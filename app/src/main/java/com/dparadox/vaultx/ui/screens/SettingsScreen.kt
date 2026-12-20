@@ -440,6 +440,34 @@ fun SettingsScreen(nav: NavController) {
             val priv by s.privMode.collectAsState("off")
             var privTick by remember { mutableIntStateOf(0) }
             val pa = com.dparadox.vaultx.data.files.PrivilegedAccess
+            // HARDENED (fork): explicit consent dialog before Root/Shizuku can be enabled.
+            var pendingPriv by remember { mutableStateOf<String?>(null) }
+            pendingPriv?.let { target ->
+                AlertDialog(
+                    onDismissRequest = { pendingPriv = null },
+                    title = { Text(if (target == "root") "Enable root access?" else "Enable Shizuku access?") },
+                    text = { Text("Vault X will be able to read, change and delete files in Android/data and Android/obb" +
+                        (if (target == "root") " by running commands as root." else " through Shizuku's privileged service.") +
+                        " A mistake here can break other apps. Only continue if you understand this.") },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            pendingPriv = null
+                            scope.launch {
+                                if (target == "root") {
+                                    val ok = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { pa.rootAvailable() }
+                                    if (ok) { s.setPrivMode("root"); Toast.makeText(ctx, "Root access enabled", Toast.LENGTH_SHORT).show() }
+                                    else Toast.makeText(ctx, "Root is not available, or Vault X was denied", Toast.LENGTH_LONG).show()
+                                } else {
+                                    s.setPrivMode("shizuku")
+                                    if (pa.shizukuRunning() && !pa.shizukuGranted()) pa.shizukuRequest()
+                                }
+                                privTick++
+                            }
+                        }) { Text("Enable") }
+                    },
+                    dismissButton = { TextButton(onClick = { pendingPriv = null }) { Text("Cancel") } }
+                )
+            }
             val status by produceState("Checking…", priv, privTick) {
                 value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                     when (priv) {
@@ -461,21 +489,8 @@ fun SettingsScreen(nav: NavController) {
             )
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 FilterChip(priv == "off", { scope.launch { s.setPrivMode("off") } }, { Text("Off") })
-                FilterChip(priv == "root", {
-                    scope.launch {
-                        val ok = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { pa.rootAvailable() }
-                        if (ok) { s.setPrivMode("root"); Toast.makeText(ctx, "Root access enabled", Toast.LENGTH_SHORT).show() }
-                        else Toast.makeText(ctx, "Root is not available, or Vault X was denied", Toast.LENGTH_LONG).show()
-                        privTick++
-                    }
-                }, { Text("Root") })
-                FilterChip(priv == "shizuku", {
-                    scope.launch {
-                        s.setPrivMode("shizuku")
-                        if (pa.shizukuRunning() && !pa.shizukuGranted()) pa.shizukuRequest()
-                        privTick++
-                    }
-                }, { Text("Shizuku") })
+                FilterChip(priv == "root", { if (priv != "root") pendingPriv = "root" }, { Text("Root") })
+                FilterChip(priv == "shizuku", { if (priv != "shizuku") pendingPriv = "shizuku" }, { Text("Shizuku") })
             }
             Text(status, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
