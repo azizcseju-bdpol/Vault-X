@@ -379,7 +379,14 @@ object ShareServer {
                     if (s.password == null || credsOk(s, user, pw)) {
                         val tok = UUID.randomUUID().toString()
                         s.sessions.add(tok)
-                        call.response.cookies.append(COOKIE, tok, path = "/", httpOnly = true)
+                        // HARDENED (fork): SameSite=Lax always; Secure when the request arrived over HTTPS
+                        // (tunnel/domain via X-Forwarded-Proto); cookie dies with the link.
+                        val secure = call.request.header("X-Forwarded-Proto")?.equals("https", true) == true
+                        val maxAge = maxOf(60L, (s.expiresAt - System.currentTimeMillis()) / 1000)
+                        call.response.cookies.append(
+                            COOKIE, tok, path = "/", httpOnly = true, secure = secure, maxAge = maxAge,
+                            extensions = mapOf("SameSite" to "Lax")
+                        )
                         log(cip, ua, "LOGIN_OK", if (s.username != null) "user=${user.take(40)}" else "")
                         call.respondText(loginJson(null, "/"), ContentType.Application.Json)
                     } else {

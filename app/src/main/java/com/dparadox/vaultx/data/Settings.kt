@@ -83,7 +83,12 @@ class Settings(private val ctx: Context) {
     suspend fun setTdApiHash(v: String) = p(K.tdHash, if (v.isBlank()) "" else Crypto.encryptString(v.trim()))
     val tgChatName = f(K.tgChatName, "");               suspend fun setTgChatName(v: String) = p(K.tgChatName, v)
     val tgChat = f(K.tgChat, "");                       suspend fun setTgChat(v: String) = p(K.tgChat, v.trim())
-    val tgBase = f(K.tgBase, "https://api.telegram.org"); suspend fun setTgBase(v: String) = p(K.tgBase, v.trim().ifBlank { "https://api.telegram.org" })
+    val tgBase = f(K.tgBase, "https://api.telegram.org")
+    /** HARDENED (fork): custom Bot API base must be https, otherwise the bot token would travel in cleartext. */
+    suspend fun setTgBase(v: String) {
+        val t = v.trim().trimEnd('/')
+        p(K.tgBase, if (t.startsWith("https://", ignoreCase = true)) t else "https://api.telegram.org")
+    }
     val trashDays = f(K.trashDays, 30);                 suspend fun setTrashDays(v: Int) = p(K.trashDays, v)
     val wifiOnly = f(K.wifiOnly, true);                 suspend fun setWifiOnly(v: Boolean) = p(K.wifiOnly, v)
     val chargingOnly = f(K.charging, false);            suspend fun setChargingOnly(v: Boolean) = p(K.charging, v)
@@ -159,7 +164,13 @@ class Settings(private val ctx: Context) {
     // ---- FTP server ----
     val ftpPort = f(K.ftpPort, 2121);                   suspend fun setFtpPort(v: Int) = p(K.ftpPort, v)
     val ftpUser = f(K.ftpUser, "vaultx");               suspend fun setFtpUser(v: String) = p(K.ftpUser, v.trim().ifBlank { "vaultx" })
-    val ftpPass = f(K.ftpPass, "");                     suspend fun setFtpPass(v: String) = p(K.ftpPass, v)
+    /** HARDENED (fork): FTP password stored Keystore-encrypted like every other secret.
+        Values written by older versions (plain text) are still read once and re-encrypted on next save. */
+    val ftpPass: Flow<String> = ctx.vxStore.data.map { pr ->
+        val raw = pr[K.ftpPass].orEmpty()
+        if (raw.isEmpty()) "" else runCatching { Crypto.decryptString(raw) }.getOrDefault(raw)
+    }
+    suspend fun setFtpPass(v: String) = p(K.ftpPass, if (v.isEmpty()) "" else Crypto.encryptString(v))
     val ftpRandom = f(K.ftpRandom, false);              suspend fun setFtpRandom(v: Boolean) = p(K.ftpRandom, v)
     val ftpHidden = f(K.ftpHidden, false);              suspend fun setFtpHidden(v: Boolean) = p(K.ftpHidden, v)
     val ftpReadOnly = f(K.ftpReadOnly, false);          suspend fun setFtpReadOnly(v: Boolean) = p(K.ftpReadOnly, v)

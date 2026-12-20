@@ -1,6 +1,7 @@
 package com.dparadox.vaultx.data.files
 
 import android.content.Context
+import com.dparadox.vaultx.security.Crypto
 import com.android.apksig.ApkSigner
 import com.reandroid.apk.ApkModule
 import com.reandroid.archive.writer.ZipAligner
@@ -163,11 +164,20 @@ object ApkCloneSign {
     private fun signingKey(ctx: Context): Pair<PrivateKey, X509Certificate> {
         val ksFile = File(ctx.filesDir, "vaultx-signing.p12")
         val prefs = ctx.getSharedPreferences("vaultx_signing", Context.MODE_PRIVATE)
-        var password = prefs.getString("pw", null)
+        // HARDENED (fork): keystore password is stored Keystore-encrypted ("enc:" prefix).
+        // A plain value from an older version is read once and immediately re-stored encrypted.
+        val stored = prefs.getString("pw", null)
+        var password: String? = when {
+            stored == null -> null
+            stored.startsWith("enc:") -> runCatching { Crypto.decryptString(stored.removePrefix("enc:")) }.getOrNull()
+            else -> stored.also {
+                runCatching { prefs.edit().putString("pw", "enc:" + Crypto.encryptString(it)).apply() }
+            }
+        }
         if (password == null) {
             val bytes = ByteArray(24).also { SecureRandom().nextBytes(it) }
             password = bytes.joinToString("") { "%02x".format(it) }
-            prefs.edit().putString("pw", password).apply()
+            prefs.edit().putString("pw", "enc:" + Crypto.encryptString(password)).apply()
         }
         if (ksFile.isFile) {
             val ks = KeyStore.getInstance("PKCS12")

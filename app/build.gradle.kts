@@ -1,4 +1,5 @@
 import java.net.URL
+import java.security.MessageDigest
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -128,7 +129,7 @@ dependencies {
     implementation("com.github.fazilus:tdlib-android:1.8.61")
 
     // Pure-JVM SSH client used for the localhost.run tunnel fallback (no native binary, uses Android DNS)
-    implementation("com.github.mwiede:jsch:0.2.+")
+    implementation("com.github.mwiede:jsch:0.2.26") // pinned (was dynamic 0.2.+); last 0.2.x release
 
     // Shizuku: optional system file access (Android/data) without root
     implementation("dev.rikka.shizuku:api:13.1.5")
@@ -148,9 +149,20 @@ dependencies {
 // Auto-download cloudflared (ARM64) at build time and package it as lib/arm64-v8a/libcloudflared.so.
 // - Output goes to build/generated/cloudflared (registered with AGP, so task ordering is correct).
 // - If you put your own binary at app/src/main/jniLibs/arm64-v8a/libcloudflared.so, the download is skipped.
-// - Never fails the build when offline.
+// - HARDENED (fork): version is PINNED and the download is verified against a known SHA-256.
+//   A hash mismatch fails the build (fail closed) instead of packaging an unverified binary.
+//   To update: bump CLOUDFLARED_VERSION and CLOUDFLARED_SHA256 together from the official
+//   cloudflare/cloudflared release notes checksum list.
+// - If the download itself fails (offline), the build continues without the tunnel binary.
 // ---------------------------------------------------------------------------
 abstract class FetchCloudflaredTask : DefaultTask() {
+    companion object {
+        const val CLOUDFLARED_VERSION = "2026.12.2"
+        const val CLOUDFLARED_SHA256 = "4dcab96c353485a9b7f3919c2762f2875560553469460c821a696b6f16e2d947"
+        fun sha256Hex(f: File): String =
+            MessageDigest.getInstance("SHA-256").digest(f.readBytes()).joinToString("") { "%02x".format(it) }
+    }
+
     @get:OutputDirectory
     abstract val outputDir: DirectoryProperty
 
@@ -160,7 +172,8 @@ abstract class FetchCloudflaredTask : DefaultTask() {
     init {
         outputs.upToDateWhen {
             val f = outputDir.get().file("arm64-v8a/libcloudflared.so").asFile
-            f.exists() && f.length() > 1_000_000
+            // Only reuse a previously downloaded binary if it still matches the pinned hash.
+            f.exists() && f.length() > 1_000_000 && sha256Hex(f) == CLOUDFLARED_SHA256
         }
     }
 
@@ -174,15 +187,24 @@ abstract class FetchCloudflaredTask : DefaultTask() {
         dir.mkdirs()
         val out = File(dir, "libcloudflared.so")
         val tmp = File(dir, "libcloudflared.so.tmp")
+        val url = URL("https://github.com/cloudflare/cloudflared/releases/download/$CLOUDFLARED_VERSION/cloudflared-linux-arm64")
         try {
-            val url = URL("https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64")
             url.openStream().use { i -> tmp.outputStream().use { o -> i.copyTo(o) } }
-            tmp.renameTo(out)
-            println("cloudflared downloaded: ${out.length() / 1024} KB")
         } catch (e: Exception) {
-            tmp.delete()
+            tmp.delete(); out.delete()
             logger.warn("cloudflared download skipped (${e.message}). Public share links via cloudflared will be unavailable.")
+            return
         }
+        val actual = sha256Hex(tmp)
+        if (actual != CLOUDFLARED_SHA256) {
+            tmp.delete(); out.delete()
+            throw GradleException(
+                "cloudflared $CLOUDFLARED_VERSION SHA-256 mismatch: expected $CLOUDFLARED_SHA256, got $actual. " +
+                "Refusing to package an unverified binary."
+            )
+        }
+        tmp.renameTo(out)
+        println("cloudflared $CLOUDFLARED_VERSION downloaded and SHA-256 verified: ${out.length() / 1024} KB")
     }
 }
 

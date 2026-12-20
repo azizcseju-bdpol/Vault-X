@@ -151,7 +151,7 @@ fun NewLinkScreen(nav: NavController, main: MainViewModel) {
                     Text("${selected.size} selected", style = MaterialTheme.typography.titleSmall)
                     if (selected.isNotEmpty()) TextButton({ selected = emptySet(); main.shareDraft = null }, contentPadding = PaddingValues(0.dp)) { Text("Clear selection") }
                 }
-                Button(enabled = selected.isNotEmpty() && !(user.isNotBlank() && pw.isBlank()), onClick = {
+                Button(enabled = selected.isNotEmpty() && !(user.isNotBlank() && pw.isBlank()) && !(tunnel && pw.isBlank()), onClick = {
                     val list = selected.toList()
                     val m = custom.toIntOrNull()?.coerceIn(1, 10080) ?: minutes
                     val pass = pw.ifBlank { null }
