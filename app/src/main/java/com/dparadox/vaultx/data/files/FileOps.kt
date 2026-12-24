@@ -12,6 +12,8 @@ import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream
 import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream
 import org.apache.commons.compress.compressors.gzip.GzipCompressorOutputStream
 import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
 import java.security.MessageDigest
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
@@ -22,6 +24,36 @@ enum class FileKind { DIR, IMAGE, VIDEO, AUDIO, PDF, TEXT, ARCHIVE, APK, OTHER }
 
 object FileOps {
     data class Volume(val name: String, val root: File, val total: Long, val free: Long)
+
+    /**
+     * Progress sink for long file operations. [done]/[total] are bytes for copy, move, compress and
+     * extract, and item counts for permanent delete; total <= 0 means the size is not known yet
+     * (indeterminate bar). Implementations may throw [OpCancelled] from [report] to stop the
+     * operation (the notification Cancel button does exactly that), so every loop below reports
+     * regularly and never swallows that exception.
+     */
+    fun interface Progress {
+        fun report(done: Long, total: Long, name: String)
+    }
+
+    /** Thrown through [Progress.report] when the user cancels from the progress notification. */
+    class OpCancelled : Exception("Cancelled")
+
+    private const val CHUNK = 128 * 1024
+
+    /** Copies [input] to [output] in chunks, reporting cumulative bytes. Returns bytes copied. */
+    private fun pump(input: InputStream, output: OutputStream, base: Long, total: Long, name: String, progress: Progress?): Long {
+        val buf = ByteArray(CHUNK)
+        var done = base
+        while (true) {
+            val r = input.read(buf)
+            if (r < 0) break
+            output.write(buf, 0, r)
+            done += r
+            progress?.report(done, total, name)
+        }
+        return done
+    }
 
     private val img = setOf("jpg", "jpeg", "png", "gif", "webp", "bmp", "heic")
     private val vid = setOf("mp4", "mkv", "webm", "avi", "mov", "3gp", "m4v", "ts")
@@ -120,16 +152,105 @@ object FileOps {
     fun size(f: File): Long = if (PrivilegedAccess.shouldUse(f) && !f.isFile) runCatching { PrivilegedAccess.exec("du -sk '" + f.path.replace("'", "'\\''") + "'").substringBefore('\t').trim().toLong() * 1024 }.getOrDefault(0L)
         else if (f.isFile) f.length() else f.walkTopDown().filter { it.isFile }.sumOf { it.length() }
 
-    fun copyTo(src: File, dst: File) {
-        if (PrivilegedAccess.shouldUse(src) || PrivilegedAccess.shouldUse(dst)) { PrivilegedAccess.copy(src, dst); return }
-        if (src.isDirectory) src.copyRecursively(dst, overwrite = false) else src.copyTo(dst, overwrite = false)
+    /**
+     * Copies [src] to [dst] (which must not exist yet), reporting bytes copied. Cancelling deletes
+     * the half-written file that was in progress, so a partial file never looks complete; files
+     * already finished inside a folder copy stay.
+     */
+    fun copyTo(src: File, dst: File, progress: Progress? = null, knownTotal: Long = -1L) {
+        if (PrivilegedAccess.shouldUse(src) || PrivilegedAccess.shouldUse(dst)) {
+            // Shell copy (Root/Shizuku): no byte stream to measure or interrupt, so the bar is
+            // indeterminate and Cancel can only take effect before/after the shell command.
+            progress?.report(0, 0, src.name)
+            PrivilegedAccess.copy(src, dst)
+            progress?.report(1, 1, src.name)
+            return
+        }
+        // Callers that already weighed a batch pass knownTotal so a big folder is not walked twice.
+        val total = if (knownTotal >= 0) knownTotal else size(src)
+        progress?.report(0, total, src.name)
+        copyTree(src, dst, 0L, total, progress)
+        progress?.report(total, total, src.name)
     }
 
-    fun moveTo(src: File, dst: File) {
-        if (PrivilegedAccess.shouldUse(src) || PrivilegedAccess.shouldUse(dst)) { PrivilegedAccess.move(src, dst); return }
-        if (src.renameTo(dst)) return
-        copyTo(src, dst)
-        src.deleteRecursively()
+    /** Recursive copy; returns cumulative bytes copied including [base]. */
+    private fun copyTree(src: File, dst: File, base: Long, total: Long, progress: Progress?): Long {
+        if (src.isDirectory) {
+            require(dst.mkdirs() || dst.isDirectory) { "Could not create folder ${dst.name}" }
+            var done = base
+            // listFiles() is null (not empty) for an unreadable folder: fail loudly instead of
+            // silently copying an empty folder, which a cross-volume move would then delete
+            // the source of.
+            val children = src.listFiles() ?: throw java.io.IOException("Could not read folder ${src.name}")
+            children.forEach { child -> done = copyTree(child, File(dst, child.name), done, total, progress) }
+            runCatching { dst.setLastModified(src.lastModified()) }
+            return done
+        }
+        require(!dst.exists()) { "${dst.name} already exists" }
+        dst.parentFile?.mkdirs()
+        try {
+            val done = src.inputStream().buffered().use { i ->
+                dst.outputStream().buffered().use { o -> pump(i, o, base, total, src.name, progress) }
+            }
+            runCatching { dst.setLastModified(src.lastModified()) }
+            return done
+        } catch (e: Exception) {
+            // Cancel or failure (disk full, source vanished): never leave a partial file
+            // behind looking complete. dst was required not to exist above, so this is ours.
+            dst.delete()
+            throw e
+        }
+    }
+
+    fun moveTo(src: File, dst: File, progress: Progress? = null, knownTotal: Long = -1L) {
+        if (PrivilegedAccess.shouldUse(src) || PrivilegedAccess.shouldUse(dst)) {
+            progress?.report(0, 0, src.name)
+            PrivilegedAccess.move(src, dst)
+            progress?.report(1, 1, src.name)
+            return
+        }
+        // Same volume: a rename is instant, no size walk needed first.
+        progress?.report(0, 0, src.name)
+        if (src.renameTo(dst)) { progress?.report(1, 1, src.name); return }
+        // Cross volume: copy with a real byte bar, then delete the source. Cancelling during the
+        // copy removes the partial destination and leaves the source untouched; cancelling during
+        // the delete phase stops between files (the destination copy is already complete).
+        val total = if (knownTotal >= 0) knownTotal else size(src)
+        copyTree(src, dst, 0L, total, progress)
+        // Delete phase: the copy is complete, so this is past the point of no return. Keep the
+        // bar at the copied total (deleteTree counts items, which would send a byte bar
+        // backwards); a completion report does not cancel, so the source is always fully
+        // removed and the caller's bookkeeping (recycle-bin row) always runs.
+        deleteTree(src, progress?.let { p -> Progress { _, _, name -> p.report(total, total, name) } }, src.name)
+        progress?.report(total, total, src.name)
+    }
+
+    /**
+     * Permanently deletes [f] bottom-up, reporting items deleted out of the total item count.
+     * Cancelling stops between items; what is already deleted stays deleted.
+     */
+    fun deleteTree(f: File, progress: Progress? = null, label: String = f.name) {
+        if (PrivilegedAccess.shouldUse(f)) {
+            progress?.report(0, 0, label)
+            PrivilegedAccess.delete(f)
+            progress?.report(1, 1, label)
+            return
+        }
+        val all = ArrayList<File>()
+        fun collect(x: File) {
+            if (x.isDirectory && !java.nio.file.Files.isSymbolicLink(x.toPath())) {
+                x.listFiles()?.forEach { collect(it) }
+            }
+            all += x
+        }
+        collect(f)
+        val total = all.size.toLong()
+        progress?.report(0, total, label)
+        all.forEachIndexed { i, x ->
+            progress?.report(i.toLong(), total, x.name)
+            require(x.delete() || !x.exists()) { "Could not delete ${x.name}" }
+        }
+        progress?.report(total, total, label)
     }
 
     fun sha1(f: File): String {
@@ -139,7 +260,11 @@ object FileOps {
     }
 
     // ---------- Archives ----------
-    fun compress(files: List<File>, out: File, format: String) {
+    /**
+     * Compresses [files] into [out], reporting input bytes read. Cancelling (or any failure)
+     * deletes the partial archive so it is never mistaken for a finished one.
+     */
+    fun compress(files: List<File>, out: File, format: String, progress: Progress? = null) {
         val entries = mutableListOf<Pair<File, String>>()
         fun collect(f: File, prefix: String) {
             val name = prefix + f.name
@@ -147,39 +272,57 @@ object FileOps {
             else entries += f to name
         }
         files.forEach { collect(it, "") }
-        when (format) {
-            "zip" -> ZipOutputStream(out.outputStream().buffered()).use { z ->
-                entries.forEach { (f, n) ->
-                    z.putNextEntry(ZipEntry(n))
-                    if (f.isFile) f.inputStream().use { it.copyTo(z) }
-                    z.closeEntry()
-                }
-            }
-            "7z" -> SevenZOutputFile(out).use { s ->
-                entries.forEach { (f, n) ->
-                    s.putArchiveEntry(s.createArchiveEntry(f, n))
-                    if (f.isFile) f.inputStream().use { i ->
-                        val buf = ByteArray(65536)
-                        while (true) { val r = i.read(buf); if (r < 0) break; s.write(buf, 0, r) }
+        val total = entries.sumOf { (f, _) -> if (f.isFile) f.length() else 0L }
+        var done = 0L
+        progress?.report(0, total, out.name)
+        try {
+            when (format) {
+                "zip" -> ZipOutputStream(out.outputStream().buffered()).use { z ->
+                    entries.forEach { (f, n) ->
+                        z.putNextEntry(ZipEntry(n))
+                        if (f.isFile) f.inputStream().buffered().use { done = pump(it, z, done, total, f.name, progress) }
+                        z.closeEntry()
                     }
-                    s.closeArchiveEntry()
                 }
-            }
-            "tar.gz" -> TarArchiveOutputStream(GzipCompressorOutputStream(out.outputStream().buffered())).use { t ->
-                t.setLongFileMode(TarArchiveOutputStream.LONGFILE_POSIX)
-                entries.forEach { (f, n) ->
-                    t.putArchiveEntry(TarArchiveEntry(f, n))
-                    if (f.isFile) f.inputStream().use { it.copyTo(t) }
-                    t.closeArchiveEntry()
+                "7z" -> SevenZOutputFile(out).use { s ->
+                    entries.forEach { (f, n) ->
+                        s.putArchiveEntry(s.createArchiveEntry(f, n))
+                        if (f.isFile) f.inputStream().buffered().use { i ->
+                            val buf = ByteArray(CHUNK)
+                            while (true) {
+                                val r = i.read(buf); if (r < 0) break
+                                s.write(buf, 0, r); done += r
+                                progress?.report(done, total, f.name)
+                            }
+                        }
+                        s.closeArchiveEntry()
+                    }
                 }
+                "tar.gz" -> TarArchiveOutputStream(GzipCompressorOutputStream(out.outputStream().buffered())).use { t ->
+                    t.setLongFileMode(TarArchiveOutputStream.LONGFILE_POSIX)
+                    entries.forEach { (f, n) ->
+                        t.putArchiveEntry(TarArchiveEntry(f, n))
+                        if (f.isFile) f.inputStream().buffered().use { done = pump(it, t, done, total, f.name, progress) }
+                        t.closeArchiveEntry()
+                    }
+                }
+                else -> error("Unsupported format")
             }
-            else -> error("Unsupported format")
+        } catch (e: Exception) {
+            out.delete()
+            throw e
         }
+        progress?.report(total, total, out.name)
     }
 
     fun isArchive(f: File) = kind(f) == FileKind.ARCHIVE
 
-    fun extract(archive: File, outDir: File) {
+    /**
+     * Extracts [archive] into [outDir], reporting bytes written against the archive's declared
+     * uncompressed size (indeterminate when the format does not declare one, e.g. plain .gz).
+     * Cancelling deletes the half-written file in progress; finished files stay.
+     */
+    fun extract(archive: File, outDir: File, progress: Progress? = null) {
         outDir.mkdirs()
         val root = outDir.canonicalPath
         fun target(name: String): File {
@@ -187,50 +330,80 @@ object FileOps {
             require(t.canonicalPath == root || t.canonicalPath.startsWith(root + File.separator)) { "Unsafe path in archive" }
             return t
         }
+        // Writes one entry; on cancel/failure the partial file is removed before rethrowing.
+        fun writeEntry(t: File, base: Long, total: Long, name: String, open: () -> InputStream): Long {
+            t.parentFile?.mkdirs()
+            try {
+                return open().buffered().use { i -> t.outputStream().buffered().use { o -> pump(i, o, base, total, name, progress) } }
+            } catch (e: Exception) {
+                t.delete()
+                throw e
+            }
+        }
         val n = archive.name.lowercase()
         when {
             n.endsWith(".zip") -> ZipFile(archive).use { z ->
-                for (e in z.entries().toList()) {
+                val list = z.entries().toList()
+                val total = list.sumOf { if (it.isDirectory || it.size < 0) 0L else it.size }
+                var done = 0L
+                progress?.report(0, total, archive.name)
+                for (e in list) {
                     val t = target(e.name)
-                    if (e.isDirectory) t.mkdirs() else {
-                        t.parentFile?.mkdirs()
-                        z.getInputStream(e).use { i -> t.outputStream().use { o -> i.copyTo(o) } }
-                    }
+                    if (e.isDirectory) t.mkdirs()
+                    else done = writeEntry(t, done, total, t.name) { z.getInputStream(e) }
                 }
+                progress?.report(total, total, archive.name)
             }
             n.endsWith(".7z") -> SevenZFile(archive).use { s ->
+                var done = 0L
+                progress?.report(0, 0, archive.name) // entry sizes are only known as entries arrive
                 while (true) {
                     val e = s.nextEntry ?: break
                     val t = target(e.name)
                     if (e.isDirectory) t.mkdirs() else {
                         t.parentFile?.mkdirs()
-                        t.outputStream().use { o ->
-                            val buf = ByteArray(65536)
-                            while (true) { val r = s.read(buf); if (r < 0) break; o.write(buf, 0, r) }
-                        }
+                        try {
+                            t.outputStream().buffered().use { o ->
+                                val buf = ByteArray(CHUNK)
+                                while (true) {
+                                    val r = s.read(buf); if (r < 0) break
+                                    o.write(buf, 0, r); done += r
+                                    progress?.report(done, 0, t.name)
+                                }
+                            }
+                        } catch (ex: Exception) { t.delete(); throw ex }
                     }
                 }
+                progress?.report(done, done, archive.name)
             }
             n.endsWith(".tar.gz") || n.endsWith(".tgz") ->
-                untar(TarArchiveInputStream(GzipCompressorInputStream(archive.inputStream().buffered()))) { target(it) }
-            n.endsWith(".tar") -> untar(TarArchiveInputStream(archive.inputStream().buffered())) { target(it) }
-            n.endsWith(".gz") -> GzipCompressorInputStream(archive.inputStream().buffered()).use { i ->
-                File(outDir, archive.nameWithoutExtension).outputStream().use { o -> i.copyTo(o) }
+                untar(TarArchiveInputStream(GzipCompressorInputStream(archive.inputStream().buffered())), progress) { target(it) }
+            n.endsWith(".tar") -> untar(TarArchiveInputStream(archive.inputStream().buffered()), progress) { target(it) }
+            n.endsWith(".gz") -> {
+                val t = File(outDir, archive.nameWithoutExtension)
+                progress?.report(0, 0, t.name)
+                val done = writeEntry(t, 0L, 0L, t.name) { GzipCompressorInputStream(archive.inputStream().buffered()) }
+                progress?.report(done, done, t.name)
             }
             else -> error("Unsupported archive")
         }
     }
 
-    private fun untar(t: TarArchiveInputStream, target: (String) -> File) {
+    private fun untar(t: TarArchiveInputStream, progress: Progress?, target: (String) -> File) {
+        var done = 0L
+        progress?.report(0, 0, "") // tar is a stream: total size is not known up front
         t.use {
             while (true) {
                 val e = t.nextTarEntry ?: break
                 val f = target(e.name)
                 if (e.isDirectory) f.mkdirs() else {
                     f.parentFile?.mkdirs()
-                    f.outputStream().use { o -> t.copyTo(o) }
+                    try {
+                        f.outputStream().buffered().use { o -> done = pump(t, o, done, 0L, f.name, progress) }
+                    } catch (ex: Exception) { f.delete(); throw ex }
                 }
             }
         }
+        progress?.report(done, done, "")
     }
 }

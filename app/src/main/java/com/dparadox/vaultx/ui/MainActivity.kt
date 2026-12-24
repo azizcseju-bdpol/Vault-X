@@ -140,7 +140,7 @@ fun LockScreen(onUnlock: () -> Unit) {
     Column(Modifier.fillMaxSize().padding(32.dp), Arrangement.Center, Alignment.CenterHorizontally) {
         com.dparadox.vaultx.ui.components.VxLogoMark(size = 72.dp)
         Spacer(Modifier.height(16.dp))
-        Text("🔒", style = MaterialTheme.typography.displayLarge)
+        Text("Locked", style = MaterialTheme.typography.headlineMedium)
         Spacer(Modifier.height(12.dp))
         Text("Vault X is locked", style = MaterialTheme.typography.titleLarge)
         Spacer(Modifier.height(20.dp))

@@ -95,7 +95,7 @@ class TelegramApi(private val http: OkHttpClient, private val settings: Settings
         }
     }
 
-    override suspend fun listRemote(): Result<List<RemoteFile>> =
+    override suspend fun listRemote(chatId: String): Result<List<RemoteFile>> =
         Result.failure(IOException("The Bot API cannot read channel history. Switch to TDLib mode to list everything in the channel."))
 
     override suspend fun pinMessage(chatId: String, messageId: Long): Result<Unit> = withContext(Dispatchers.IO) {

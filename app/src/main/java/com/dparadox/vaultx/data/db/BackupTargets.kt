@@ -56,7 +56,7 @@ object BackupTargets {
             if (old == null) dao.addTarget(BackupTarget(k, t)) else if (old.title != t) dao.rename(k, t)
         }
         val active = chatKey(sl.settings.tgChat.first())
-        if (selected.isNotEmpty() && active !in keys) setActive(sl, selected.first().first, selected.first().second)
+        if (selected.isEmpty()) { sl.settings.setTgChat(""); sl.settings.setTgChatName("") } else if (active !in keys) setActive(sl, selected.first().first, selected.first().second)
     }
 
     /** The channel that the Cloud tab shows and that manual uploads from Files go to. */

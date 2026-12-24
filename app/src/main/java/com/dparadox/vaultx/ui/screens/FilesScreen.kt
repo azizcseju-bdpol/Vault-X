@@ -8,6 +8,9 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -30,6 +33,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -39,9 +43,11 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.core.graphics.drawable.toBitmap
 import androidx.navigation.NavController
 import coil.compose.AsyncImage
 import com.dparadox.vaultx.data.files.FileKind
@@ -103,6 +109,10 @@ fun FilesScreen(nav: NavController, main: MainViewModel, vm: FilesViewModel = vi
     var mergeApkFile by remember { mutableStateOf<File?>(null) }
     var signApkFile by remember { mutableStateOf<File?>(null) }
     var downgradeApkFile by remember { mutableStateOf<File?>(null) }
+    var apkInfoFile by remember { mutableStateOf<File?>(null) }      // normal .apk tap popup
+    var splitApkFile by remember { mutableStateOf<File?>(null) }     // .apks/.xapk/.apkm tap popup
+    var privInstallFile by remember { mutableStateOf<File?>(null) }  // FUNCTION > Install via Shizuku/Root
+    var cloneLabelPkg by remember { mutableStateOf<Pair<String, String?>?>(null) }
     DisposableEffect(Unit) { onDispose { main.forceHideNav = false } }
 
     // Back order (MP Manager style): search -> selection -> recents -> up one folder
@@ -186,16 +196,27 @@ fun FilesScreen(nav: NavController, main: MainViewModel, vm: FilesViewModel = vi
             return
         }
         vm.markOpened(f)
+        // APK / split-bundle taps get the MT Manager-style popups in every UI style
+        // (Tools > APK Manager stays as it is). Archives keep their dialog.
+        fun routeFile(file: File) {
+            when {
+                com.dparadox.vaultx.data.files.ApkSplitMerge.isBundle(file) -> splitApkFile = file
+                file.extension.equals("apk", true) -> apkInfoFile = file
+                FileOps.isArchive(file) -> dialog = FileDialog.Archive(file)
+                else -> openFile(ctx, nav, file)
+            }
+        }
         if (com.dparadox.vaultx.data.files.PrivilegedAccess.shouldUse(f)) {
-            // Android/data (Root / Shizuku): copy to the cache first, then open the copy
+            // Android/data (Root / Shizuku): copy to the cache first, then open the copy.
+            // For an APK/bundle the popup then acts on that cache copy (same name/content).
             scope.launch {
                 runCatching { vm.pullToCache(f) }
-                    .onSuccess { c -> if (FileOps.isArchive(c)) dialog = FileDialog.Archive(c) else openFile(ctx, nav, c) }
+                    .onSuccess { c -> routeFile(c) }
                     .onFailure { vm.message = it.message ?: "Cannot read this file" }
             }
             return
         }
-        if (FileOps.isArchive(f)) dialog = FileDialog.Archive(f) else openFile(ctx, nav, f)
+        routeFile(f)
     }
 
     Box(Modifier.fillMaxSize()) {
@@ -341,10 +362,37 @@ fun FilesScreen(nav: NavController, main: MainViewModel, vm: FilesViewModel = vi
         SnackbarHost(snack, Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(horizontal = 12.dp).padding(bottom = if (selecting) 96.dp else if (main.navShown) 112.dp else 16.dp))
     }
 
-    cloneApkFile?.let { f -> CloneApkDialog(CloneSource(f, false, f.nameWithoutExtension, null)) { cloneApkFile = null } }
+    cloneApkFile?.let { f ->
+        val lp = cloneLabelPkg
+        CloneApkDialog(CloneSource(f, false, lp?.first ?: f.nameWithoutExtension, lp?.second)) {
+            cloneApkFile = null; cloneLabelPkg = null
+        }
+    }
     signApkFile?.let { f -> SignApkDialog(f) { signApkFile = null } }
     downgradeApkFile?.let { f -> DowngradeApkDialog(f, onDismiss = { downgradeApkFile = null }) }
     mergeApkFile?.let { f -> MergeApkDialog(f) { mergeApkFile = null } }
+    apkInfoFile?.let { f ->
+        ApkInfoDialog(
+            file = f,
+            onDismiss = { apkInfoFile = null },
+            onMessage = { vm.message = it },
+            onSign = { apkInfoFile = null; signApkFile = it },
+            onClone = { file, label, pkg -> apkInfoFile = null; cloneApkFile = file; cloneLabelPkg = label to pkg },
+            onDowngrade = { apkInfoFile = null; downgradeApkFile = it },
+            onView = { apkInfoFile = null; nav.navigate("apkcontents/" + com.dparadox.vaultx.ui.Nav.enc(it.path)) },
+            onPrivilegedInstall = { apkInfoFile = null; privInstallFile = it },
+            onProperties = { apkInfoFile = null; dialog = FileDialog.Info(it) }
+        )
+    }
+    splitApkFile?.let { f ->
+        SplitOpenDialog(
+            file = f,
+            onDismiss = { splitApkFile = null },
+            onView = { splitApkFile = null; nav.navigate("apkcontents/" + com.dparadox.vaultx.ui.Nav.enc(it.path)) },
+            onConvert = { splitApkFile = null; mergeApkFile = it }
+        )
+    }
+    privInstallFile?.let { f -> PrivilegedInstallDialog(f) { privInstallFile = null } }
 
     if (managePlaces) {
         ManagePlacesDialog(
@@ -1040,9 +1088,11 @@ fun FolderPickerDialog(start: File, root: File, onDismiss: () -> Unit, onPick: (
 }
 
 /**
- * Dual-Pane browser: two independent folders side by side (screenshot layout).
- * The active pane is underlined; file operations reuse FilesViewModel, and the
- * selection bar / dialogs act on the active pane because vm.current tracks it.
+ * Dual-Pane browser, MT Manager style: one top header for the active pane
+ * (full path + Folders/Files/Disk), two compact panes, a three-dot menu and
+ * the bottom back/forward/new/swap/up bar. Every menu item is wired to a real
+ * action; there are no dead buttons. File operations reuse FilesViewModel,
+ * and the selection bar / dialogs act on the active pane (vm.current tracks it).
  */
 @Composable
 private fun DualPaneBrowser(
@@ -1060,16 +1110,20 @@ private fun DualPaneBrowser(
     onRecents: () -> Unit,
     onSavedPlaces: () -> Unit
 ) {
+    val ctx = LocalContext.current
     val openDrawer = LocalOpenDrawer.current
     var query by remember { mutableStateOf("") }
     var overflow by remember { mutableStateOf(false) }
+    var sortDialog by remember { mutableStateOf(false) }
+    var filterDialog by remember { mutableStateOf(false) }
     var leftItems by remember { mutableStateOf<List<File>>(emptyList()) }
     var rightItems by remember { mutableStateOf<List<File>>(emptyList()) }
     var searchItems by remember { mutableStateOf<List<File>>(emptyList()) }
+    val favs by vm.favorites.collectAsState()
 
     LaunchedEffect(Unit) {
         val root = vm.storageRoot()
-        if (vm.dualLeft == null) vm.dualSet(0, root)
+        if (vm.dualLeft == null) vm.dualSet(0, vm.dualHome ?: root)
         if (vm.dualRight == null) {
             val dl = File(root, "Download")
             vm.dualSet(1, if (dl.isDirectory) dl else root)
@@ -1084,7 +1138,6 @@ private fun DualPaneBrowser(
         leftItems = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { FileOps.list(d, hidden, mode) }
     }
     LaunchedEffect(vm.dualRight, vm.dualRefresh, vm.sort, vm.showHidden) {
-        // Capture snapshot state on main before IO (reading it on a worker thread can crash).
         val d = vm.dualRight ?: return@LaunchedEffect
         val hidden = vm.showHidden
         val mode = vm.sort
@@ -1096,6 +1149,13 @@ private fun DualPaneBrowser(
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { FileOps.search(d, query) }
         else emptyList()
     }
+
+    // Extension filter (MT "Filter"): folders always stay, files must match.
+    val filterExts = remember(vm.dualFilter) {
+        vm.dualFilter.split(',', ' ', ';').map { it.trim().trimStart('.').lowercase() }.filter { it.isNotEmpty() }.toSet()
+    }
+    fun filtered(items: List<File>): List<File> =
+        if (filterExts.isEmpty()) items else items.filter { it.isDirectory || it.extension.lowercase() in filterExts }
 
     fun paneClick(pane: Int, f: File) {
         vm.dualActivate(pane)
@@ -1117,6 +1177,12 @@ private fun DualPaneBrowser(
         vm.paste(listOf(dest))
     }
 
+    val activeDir = vm.dualDir(vm.dualActive)
+    val activeItems = if (vm.dualActive == 0) leftItems else rightItems
+    val volume = vm.volumes.firstOrNull { v -> activeDir?.path?.startsWith(v.root.path) == true }
+        ?: vm.volumes.firstOrNull()
+    val bookmarked = activeDir != null && favs.any { it.path == activeDir.path }
+
     val navInset = with(androidx.compose.ui.platform.LocalDensity.current) {
         WindowInsets.navigationBars.getBottom(this).toDp()
     }
@@ -1129,47 +1195,131 @@ private fun DualPaneBrowser(
     )
 
     Column(Modifier.fillMaxSize().statusBarsPadding().imePadding()) {
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            if (openDrawer != null) IconButton(onClick = openDrawer) { Icon(Icons.Rounded.Menu, "Menu") }
-            Column(Modifier.weight(1f)) {
-                Text(
-                    if (vm.selected.isNotEmpty()) "${vm.selected.size} selected" else "Vault X",
-                    style = MaterialTheme.typography.titleMedium, maxLines = 1
-                )
-                Text(
-                    "Dual-Pane", style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1
-                )
-            }
-            IconButton({ onSearching(!searching); if (searching) query = "" }) { Icon(Icons.Rounded.Search, "Search") }
-            Box {
-                IconButton({ overflow = true }) { Icon(Icons.Rounded.MoreVert, "More") }
-                DropdownMenu(overflow, { overflow = false }) {
-                    DropdownMenuItem(text = { Text("Dashboard") }, onClick = { overflow = false; onDashboard() })
-                    DropdownMenuItem(text = { Text("Recents") }, onClick = { overflow = false; onRecents() })
-                    DropdownMenuItem(text = { Text("Saved places") }, onClick = { overflow = false; onSavedPlaces() })
-                    DropdownMenuItem(
-                        text = { Text("Select all in active pane") },
-                        onClick = {
-                            overflow = false
-                            vm.selected = (if (vm.dualActive == 0) leftItems else rightItems).map { it.path }.toSet()
-                        }
+        // MT-style header: active pane path + counts/disk, drawer left, three-dot right.
+        Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
+            Row(
+                Modifier.fillMaxWidth().padding(start = 2.dp, end = 2.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (openDrawer != null) IconButton(onClick = openDrawer) { Icon(Icons.Rounded.Menu, "Menu") }
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        if (vm.selected.isNotEmpty()) "${vm.selected.size} selected"
+                        else (activeDir?.path ?: "Vault X"),
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                        maxLines = 1, overflow = TextOverflow.Ellipsis
                     )
-                    SortMode.values().forEach { m ->
+                    Text(
+                        buildString {
+                            append("Folders: ${activeItems.count { it.isDirectory }}  ")
+                            append("Files: ${activeItems.count { !it.isDirectory }}")
+                            volume?.let {
+                                append("  Disk: ${FileOps.formatSize(it.total - it.free)}/${FileOps.formatSize(it.total)}")
+                            }
+                            if (filterExts.isNotEmpty()) append("  Filter: ${filterExts.joinToString(",")}")
+                        },
+                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Box {
+                    IconButton({ overflow = true }) { Icon(Icons.Rounded.MoreVert, "More") }
+                    DropdownMenu(overflow, { overflow = false }) {
                         DropdownMenuItem(
-                            text = { Text("Sort: " + m.name.lowercase().replaceFirstChar { it.uppercase() }) },
-                            trailingIcon = { if (vm.sort == m) Icon(Icons.Rounded.Check, null) },
-                            onClick = { vm.sort = m; overflow = false }
+                            text = { Text("Refresh") },
+                            leadingIcon = { Icon(Icons.Rounded.Refresh, null) },
+                            onClick = { overflow = false; vm.dualRefresh++; vm.reload(); vm.refreshVolumes() }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Search") },
+                            leadingIcon = { Icon(Icons.Rounded.Search, null) },
+                            onClick = { overflow = false; onSearching(true) }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Select all") },
+                            leadingIcon = { Icon(Icons.Rounded.SelectAll, null) },
+                            onClick = {
+                                overflow = false
+                                vm.selected = filtered(activeItems).map { it.path }.toSet()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(if (filterExts.isEmpty()) "Filter" else "Filter (${filterExts.joinToString(",")})") },
+                            leadingIcon = { Icon(Icons.Rounded.FilterList, null) },
+                            onClick = { overflow = false; filterDialog = true }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Sort") },
+                            leadingIcon = { Icon(Icons.Rounded.Sort, null) },
+                            onClick = { overflow = false; sortDialog = true }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Open terminal") },
+                            leadingIcon = { Icon(Icons.Rounded.Terminal, null) },
+                            onClick = { overflow = false; nav.navigate("console") }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Hidden files") },
+                            leadingIcon = { Icon(if (vm.showHidden) Icons.Rounded.Visibility else Icons.Rounded.VisibilityOff, null) },
+                            trailingIcon = { Checkbox(vm.showHidden, null) },
+                            onClick = { vm.showHidden = !vm.showHidden; overflow = false }
+                        )
+                        if (activeDir != null) {
+                            DropdownMenuItem(
+                                text = { Text(if (bookmarked) "Remove bookmark" else "Add to bookmarks") },
+                                leadingIcon = { Icon(if (bookmarked) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder, null) },
+                                onClick = {
+                                    overflow = false
+                                    vm.toggleFavorite(activeDir)
+                                    vm.message = if (bookmarked) "Bookmark removed" else "Bookmarked ${activeDir.path}"
+                                }
+                            )
+                        }
+                        DropdownMenuItem(
+                            text = { Text("Bookmarks") },
+                            leadingIcon = { Icon(Icons.Rounded.Star, null) },
+                            onClick = { overflow = false; onSavedPlaces() }
+                        )
+                        if (activeDir != null) {
+                            DropdownMenuItem(
+                                text = { Text("Set as Home") },
+                                leadingIcon = { Icon(Icons.Rounded.Home, null) },
+                                onClick = { overflow = false; vm.dualSetHome(activeDir) }
+                            )
+                        }
+                        vm.dualHome?.let { home ->
+                            DropdownMenuItem(
+                                text = { Text("Open Home") },
+                                leadingIcon = { Icon(Icons.Rounded.FolderOpen, null) },
+                                onClick = { overflow = false; vm.dualSet(vm.dualActive, home) }
+                            )
+                        }
+                        HorizontalDivider()
+                        DropdownMenuItem(
+                            text = { Text("Dashboard") },
+                            leadingIcon = { Icon(Icons.Rounded.Dashboard, null) },
+                            onClick = { overflow = false; onDashboard() }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Recents") },
+                            leadingIcon = { Icon(Icons.Rounded.History, null) },
+                            onClick = { overflow = false; onRecents() }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Preferences") },
+                            leadingIcon = { Icon(Icons.Rounded.Settings, null) },
+                            onClick = { overflow = false; nav.navigate("settings") }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Exit") },
+                            leadingIcon = { Icon(Icons.Rounded.ExitToApp, null) },
+                            onClick = {
+                                overflow = false
+                                (ctx as? android.app.Activity)?.finish()
+                            }
                         )
                     }
-                    DropdownMenuItem(
-                        text = { Text(if (vm.showHidden) "Hide hidden files" else "Show hidden files") },
-                        onClick = { vm.showHidden = !vm.showHidden; overflow = false }
-                    )
-                    DropdownMenuItem(text = { Text("Settings") }, onClick = { overflow = false; nav.navigate("settings") })
                 }
             }
         }
@@ -1177,6 +1327,9 @@ private fun DualPaneBrowser(
             OutlinedTextField(
                 query, { query = it }, singleLine = true,
                 placeholder = { Text("Search in active pane") },
+                trailingIcon = {
+                    IconButton({ onSearching(false); query = "" }) { Icon(Icons.Rounded.Close, "Close search") }
+                },
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
             )
         }
@@ -1185,7 +1338,7 @@ private fun DualPaneBrowser(
         Row(Modifier.weight(1f).fillMaxWidth()) {
             DualPane(
                 pane = 0, dir = vm.dualLeft,
-                items = if (searching && query.isNotBlank() && vm.dualActive == 0) searchItems else leftItems,
+                items = filtered(if (searching && query.isNotBlank() && vm.dualActive == 0) searchItems else leftItems),
                 active = vm.dualActive == 0, vm = vm,
                 onHeader = { vm.dualActivate(0) },
                 onClick = { paneClick(0, it) }, onLong = { paneLong(0, it) },
@@ -1194,7 +1347,7 @@ private fun DualPaneBrowser(
             VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             DualPane(
                 pane = 1, dir = vm.dualRight,
-                items = if (searching && query.isNotBlank() && vm.dualActive == 1) searchItems else rightItems,
+                items = filtered(if (searching && query.isNotBlank() && vm.dualActive == 1) searchItems else rightItems),
                 active = vm.dualActive == 1, vm = vm,
                 onHeader = { vm.dualActivate(1) },
                 onClick = { paneClick(1, it) }, onLong = { paneLong(1, it) },
@@ -1232,19 +1385,20 @@ private fun DualPaneBrowser(
             }
         }
 
+        // MT bottom bar: back / forward / new / swap / up (active pane).
         Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
             Row(
-                Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp),
+                Modifier.fillMaxWidth().padding(horizontal = 8.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 val histIdx = if (vm.dualActive == 0) vm.dualHistLi else vm.dualHistRi
                 val histSize = if (vm.dualActive == 0) vm.dualHistL.size else vm.dualHistR.size
                 IconButton({ vm.dualBack(vm.dualActive) }, enabled = histIdx > 0) {
-                    Icon(Icons.Rounded.ArrowBack, "Back")
+                    Icon(Icons.Rounded.ChevronLeft, "Back")
                 }
                 IconButton({ vm.dualForward(vm.dualActive) }, enabled = histIdx < histSize - 1) {
-                    Icon(Icons.Rounded.ArrowForward, "Forward")
+                    Icon(Icons.Rounded.ChevronRight, "Forward")
                 }
                 Box {
                     IconButton({ onAddMenu(true) }) { Icon(Icons.Rounded.Add, "New") }
@@ -1254,13 +1408,74 @@ private fun DualPaneBrowser(
                     }
                 }
                 IconButton({ vm.dualSwap() }) { Icon(Icons.Rounded.SwapHoriz, "Swap panes") }
-                IconButton({
-                    val dir = vm.dualDir(vm.dualActive)
-                    dir?.parentFile?.let { vm.dualSet(vm.dualActive, it) }
-                }) { Icon(Icons.Rounded.ArrowUpward, "Up") }
+                IconButton(
+                    {
+                        val dir = vm.dualDir(vm.dualActive)
+                        dir?.parentFile?.let { vm.dualSet(vm.dualActive, it) }
+                    },
+                    enabled = activeDir?.parentFile != null
+                ) { Icon(Icons.Rounded.ArrowUpward, "Up") }
             }
         }
         Spacer(Modifier.height(bottomPad))
+    }
+
+    if (sortDialog) {
+        AlertDialog(
+            onDismissRequest = { sortDialog = false },
+            title = { Text("Sort") },
+            text = {
+                Column {
+                    SortMode.values().forEach { m ->
+                        Row(
+                            Modifier.fillMaxWidth().clickable { vm.sort = m; sortDialog = false }
+                                .padding(vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(vm.sort == m, null)
+                            Spacer(Modifier.width(10.dp))
+                            Text(m.name.lowercase().replaceFirstChar { it.uppercase() })
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton({ sortDialog = false }) { Text("Close") } }
+        )
+    }
+    if (filterDialog) {
+        var text by remember(vm.dualFilter) { mutableStateOf(vm.dualFilter) }
+        AlertDialog(
+            onDismissRequest = { filterDialog = false },
+            title = { Text("Filter by extension") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Only files with these extensions are shown. Folders always stay visible. Leave empty to show everything.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        text, { text = it }, singleLine = true,
+                        placeholder = { Text("e.g. apk, zip, pdf") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("apk", "zip", "pdf", "mp4").forEach { ext ->
+                            FilterChip(text == ext, { text = ext }, { Text(ext) })
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton({ vm.dualFilter = text.trim(); filterDialog = false }) { Text("Apply") }
+            },
+            dismissButton = {
+                Row {
+                    TextButton({ vm.dualFilter = ""; filterDialog = false }) { Text("Clear") }
+                    TextButton({ filterDialog = false }) { Text("Cancel") }
+                }
+            }
+        )
     }
 }
 
@@ -1277,48 +1492,37 @@ private fun DualPane(
     modifier: Modifier = Modifier
 ) {
     Column(modifier.fillMaxHeight()) {
-        Column(
+        // Compact per-pane path strip; the full header above follows the active pane.
+        Box(
             Modifier.fillMaxWidth()
                 .background(if (active) MaterialTheme.colorScheme.surfaceContainer else MaterialTheme.colorScheme.surface)
                 .clickable { onHeader() }
-                .padding(horizontal = 10.dp, vertical = 8.dp)
+                .padding(horizontal = 8.dp, vertical = 4.dp)
         ) {
             Text(
                 dir?.path ?: "…",
-                style = MaterialTheme.typography.titleSmall,
+                style = MaterialTheme.typography.bodySmall.copy(
+                    fontSize = 11.sp,
+                    fontWeight = if (active) FontWeight.Bold else FontWeight.Normal
+                ),
+                color = if (active) MaterialTheme.colorScheme.onSurface
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1, overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                "Folders: ${items.count { it.isDirectory }}  Files: ${items.count { !it.isDirectory }}",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1
             )
         }
         Box(
-            Modifier.fillMaxWidth().height(3.dp)
+            Modifier.fillMaxWidth().height(2.dp)
                 .background(if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant)
         )
         if (dir == null) {
             Box(Modifier.fillMaxSize(), Alignment.Center) {
                 Text("…", color = MaterialTheme.colorScheme.outline)
             }
-        } else if (items.isEmpty() && dir.parentFile == null) {
-            Box(Modifier.fillMaxSize().padding(16.dp), Alignment.Center) {
-                Text(
-                    if (com.dparadox.vaultx.data.files.PrivilegedAccess.isRestricted(dir) &&
-                        !com.dparadox.vaultx.data.files.PrivilegedAccess.enabled)
-                        "No access. Turn on Root or Shizuku in Settings → System file access."
-                    else "Empty",
-                    color = MaterialTheme.colorScheme.outline,
-                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
-                )
-            }
         } else {
             LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 8.dp)) {
                 dir.parentFile?.let { parent ->
                     item(key = "up$pane") {
-                        DualRow(parent, "..", false, vm.selected.isNotEmpty(), { onClick(parent) }, {})
+                        DualRow(parent, "..", false, false, { vm.dualActivate(pane); vm.dualSet(pane, parent) }, {})
                     }
                 }
                 items(items, key = { "p$pane" + it.path }, contentType = { if (it.isDirectory) "dir" else "file" }) { f ->
@@ -1339,11 +1543,18 @@ private fun DualPane(
     }
 }
 
+private val dualDateFmt = SimpleDateFormat("yy-MM-dd HH:mm", Locale.getDefault())
+
+/**
+ * Compact MT Manager-like row: small icon, name (always wraps in full, never
+ * ellipsized), and a one-line "yy-MM-dd HH:mm  size" subtitle, so many more
+ * items fit per screen than the normal file rows.
+ */
 @Composable
 private fun DualRow(f: File, label: String, selected: Boolean, selecting: Boolean, onClick: () -> Unit, onLong: () -> Unit) {
     val isUp = label == ".."
     // Hidden entries (dotfiles) are dimmed, symlinks are tagged in the
-    // subtitle -- same signals MP Manager gives, so neither is mistaken
+    // subtitle -- same signals MT Manager gives, so neither is mistaken
     // for a normal file/folder at a glance.
     val hidden = !isUp && f.name.startsWith(".")
     val symlink = remember(f.path) {
@@ -1353,20 +1564,18 @@ private fun DualRow(f: File, label: String, selected: Boolean, selecting: Boolea
         else MaterialTheme.colorScheme.onSurface
     Row(
         Modifier.fillMaxWidth()
-            .heightIn(min = 48.dp)
+            .heightIn(min = 42.dp)
             .background(if (selected) MaterialTheme.colorScheme.primaryContainer else androidx.compose.ui.graphics.Color.Transparent)
             .combinedClickable(onClick = onClick, onLongClick = onLong)
-            .padding(horizontal = 10.dp, vertical = 6.dp),
+            .padding(horizontal = 8.dp, vertical = 3.dp),
         verticalAlignment = Alignment.Top
     ) {
-        // Top-aligned so the icon lines up with the first line of a wrapped
-        // name; the 1dp nudge matches the name's line-height padding.
-        Box(Modifier.padding(top = 1.dp).alpha(if (hidden) 0.55f else 1f)) { FileThumb(f, 34) }
-        Spacer(Modifier.width(10.dp))
+        Box(Modifier.padding(top = 2.dp).alpha(if (hidden) 0.55f else 1f)) { FileThumb(f, 28) }
+        Spacer(Modifier.width(8.dp))
         Column(Modifier.weight(1f)) {
             FileNameText(
                 label,
-                MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                MaterialTheme.typography.bodyMedium.copy(fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
                 color = if (hidden) nameColor.copy(alpha = 0.55f) else nameColor
             )
             // No subtitle on the ".." row: the parent folder's date there
@@ -1374,12 +1583,12 @@ private fun DualRow(f: File, label: String, selected: Boolean, selecting: Boolea
             if (!isUp) Text(
                 remember(f.path, symlink) {
                     buildString {
-                        append(dateFmt.format(Date(f.lastModified())))
+                        append(dualDateFmt.format(Date(f.lastModified())))
                         if (!f.isDirectory) append("  ").append(FileOps.formatSize(f.length()))
                         if (symlink) append("  \u2022 Link")
                     }
                 },
-                style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp, lineHeight = 14.sp),
+                style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp, lineHeight = 13.sp),
                 color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.75f)
                     else MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1, overflow = TextOverflow.Ellipsis
@@ -1395,5 +1604,279 @@ private fun DualRow(f: File, label: String, selected: Boolean, selecting: Boolea
                 else MaterialTheme.colorScheme.outline,
             modifier = Modifier.padding(start = 6.dp, top = 2.dp).size(20.dp)
         )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// APK / split-bundle tap popups (MT Manager style)
+// ---------------------------------------------------------------------------
+
+/**
+ * Normal .apk tap: icon, app name + version, package / version code / file
+ * size / signature schemes / protection, and FUNCTION / VIEW / INSTALL.
+ * FUNCTION lists only functions VaultX really has (Sign, Clone, Downgrade,
+ * View contents, Share, privileged install when Shizuku/Root is ready,
+ * Properties). There is deliberately no "Kill Signature Verification":
+ * that needs dex bytecode patching, which no library in this app can do
+ * (ARSCLib edits manifest/resources, apksig only signs), so a button for it
+ * would either do nothing or produce a broken APK.
+ */
+@Composable
+internal fun ApkInfoDialog(
+    file: File,
+    onDismiss: () -> Unit,
+    onMessage: (String) -> Unit,
+    onSign: (File) -> Unit,
+    onClone: (File, String, String?) -> Unit,
+    onDowngrade: (File) -> Unit,
+    onView: (File) -> Unit,
+    onPrivilegedInstall: (File) -> Unit,
+    onProperties: (File) -> Unit
+) {
+    val ctx = LocalContext.current
+    var showFunctions by remember(file.path) { mutableStateOf(false) }
+    val info by produceState<com.dparadox.vaultx.data.files.ApkPopupInfo?>(null, file.path) {
+        value = runCatching { com.dparadox.vaultx.data.files.ApkTools.popupInfo(ctx, file) }.getOrNull()
+    }
+    val icon by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, file.path) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching {
+                com.dparadox.vaultx.data.files.ApkManager.iconOfFile(ctx, file)
+                    ?.toBitmap(144, 144)
+                    ?.asImageBitmap()
+            }.getOrNull()
+        }
+    }
+    val backend = remember { com.dparadox.vaultx.data.files.ApkTools.backendLabel() }
+
+    if (showFunctions) {
+        Dialog(onDismissRequest = { showFunctions = false }) {
+            Surface(shape = RoundedCornerShape(8.dp), tonalElevation = 6.dp) {
+                Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 8.dp)) {
+                    ApkFunctionRow("Sign APK", Icons.Rounded.Draw) { onSign(file) }
+                    ApkFunctionRow("Clone APK", Icons.Rounded.ContentCopy) {
+                        onClone(file, info?.label ?: file.nameWithoutExtension, info?.pkg)
+                    }
+                    ApkFunctionRow("Downgrade installed app", Icons.Rounded.History) { onDowngrade(file) }
+                    ApkFunctionRow("View APK contents", Icons.Rounded.FolderOpen) { onView(file) }
+                    ApkFunctionRow("Share APK", Icons.Rounded.Share) {
+                        runCatching { com.dparadox.vaultx.data.files.ApkManager.share(ctx, file) }
+                            .onFailure { onMessage(it.message ?: "Cannot share this APK") }
+                        onDismiss()
+                    }
+                    if (backend != null) {
+                        ApkFunctionRow(
+                            "Install via ${if (backend == "shizuku") "Shizuku" else "Root"}",
+                            Icons.Rounded.AdminPanelSettings
+                        ) { onPrivilegedInstall(file) }
+                    }
+                    ApkFunctionRow("Properties", Icons.Rounded.Info) { onProperties(file) }
+                }
+            }
+        }
+        return
+    }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(shape = RoundedCornerShape(8.dp), tonalElevation = 6.dp) {
+            Column(Modifier.fillMaxWidth().padding(20.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    val bmp = icon
+                    if (bmp != null) Image(bmp, null, Modifier.size(52.dp))
+                    else Box(Modifier.size(52.dp), Alignment.Center) {
+                        Icon(Icons.Rounded.Android, null, Modifier.size(40.dp), tint = MaterialTheme.colorScheme.primary)
+                    }
+                    Spacer(Modifier.width(14.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            info?.label ?: file.nameWithoutExtension,
+                            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                            maxLines = 2, overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            info?.versionName?.ifBlank { null } ?: "Reading APK…",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
+                ApkInfoRow("Package name", info?.pkg ?: "…")
+                ApkInfoRow("Version code", info?.versionCode?.takeIf { it > 0 }?.toString() ?: "…")
+                ApkInfoRow("File size", FileOps.formatSize(file.length()))
+                ApkInfoRow("Signature", info?.signatureSchemes ?: "…")
+                ApkInfoRow("Protection", info?.protection ?: "…")
+                if (info != null && (info!!.minSdk > 0 || info!!.targetSdk > 0)) {
+                    ApkInfoRow("SDK", "min ${info!!.minSdk} / target ${info!!.targetSdk}")
+                }
+                info?.installedVersion?.let { ApkInfoRow("Installed", it) }
+                Spacer(Modifier.height(14.dp))
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    TextButton({ showFunctions = true }) { Text("FUNCTION") }
+                    Spacer(Modifier.weight(1f))
+                    TextButton({ onView(file) }) { Text("VIEW") }
+                    TextButton({
+                        val msg = com.dparadox.vaultx.data.files.ApkManager.install(ctx, file)
+                        if (msg != null) onMessage(msg)
+                        onDismiss()
+                    }) { Text("INSTALL") }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Split bundle (.apks/.xapk/.apkm) tap: "Open with…" Install / View /
+ * Convert to apk. Install uses the existing privileged split installer
+ * (Shizuku/Root session install); if that is unavailable or fails, the error
+ * is shown here with Convert to apk as the fallback. View opens the existing
+ * APK contents browser, Convert opens the existing merge dialog.
+ */
+@Composable
+internal fun SplitOpenDialog(
+    file: File,
+    onDismiss: () -> Unit,
+    onView: (File) -> Unit,
+    onConvert: (File) -> Unit
+) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var progress by remember(file.path) { mutableStateOf<String?>(null) }
+    var result by remember(file.path) { mutableStateOf<String?>(null) }
+    var error by remember(file.path) { mutableStateOf<String?>(null) }
+
+    Dialog(onDismissRequest = { if (progress == null) onDismiss() }) {
+        Surface(shape = RoundedCornerShape(8.dp), tonalElevation = 6.dp) {
+            Column(Modifier.fillMaxWidth().padding(20.dp)) {
+                Text(
+                    if (result != null) "Installed" else "Open with…",
+                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold)
+                )
+                Text(
+                    "${file.name} · ${FileOps.formatSize(file.length())}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 4.dp, bottom = 10.dp)
+                )
+                when {
+                    progress != null -> Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator()
+                        Text(progress!!, Modifier.padding(start = 16.dp))
+                    }
+                    result != null -> {
+                        Text(result!!, style = MaterialTheme.typography.bodyMedium)
+                        Row(Modifier.fillMaxWidth().padding(top = 14.dp), horizontalArrangement = Arrangement.End) {
+                            TextButton(onDismiss) { Text("Done") }
+                        }
+                    }
+                    else -> {
+                        error?.let {
+                            Text(
+                                it, color = MaterialTheme.colorScheme.error,
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.padding(bottom = 10.dp)
+                            )
+                        }
+                        SplitChoiceRow("Install") {
+                            error = null
+                            progress = "Starting…"
+                            scope.launch {
+                                runCatching {
+                                    com.dparadox.vaultx.data.files.ApkTools.installBundle(ctx, file) { progress = it }
+                                }.onSuccess { result = it }
+                                    .onFailure {
+                                        error = (it.message ?: "Split install failed") +
+                                            "\n\nYou can Convert to apk instead, then install the merged APK."
+                                    }
+                                progress = null
+                            }
+                        }
+                        SplitChoiceRow("View") { onView(file) }
+                        SplitChoiceRow("Convert to apk") { onConvert(file) }
+                        Row(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.End) {
+                            TextButton(onDismiss) { Text("Cancel") }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** FUNCTION > Install via Shizuku/Root for a normal APK (existing privileged installer). */
+@Composable
+internal fun PrivilegedInstallDialog(file: File, onDismiss: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var progress by remember(file.path) { mutableStateOf<String?>("Starting…") }
+    var result by remember(file.path) { mutableStateOf<String?>(null) }
+    var error by remember(file.path) { mutableStateOf<String?>(null) }
+    LaunchedEffect(file.path) {
+        runCatching {
+            com.dparadox.vaultx.data.files.ApkTools.installSingle(file) { progress = it }
+        }.onSuccess { result = it }
+            .onFailure { error = it.message ?: "Install failed" }
+        progress = null
+    }
+    AlertDialog(
+        onDismissRequest = { if (progress == null) onDismiss() },
+        title = { Text("Install ${file.name}", maxLines = 2, overflow = TextOverflow.Ellipsis) },
+        text = {
+            when {
+                progress != null -> Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator()
+                    Text(progress!!, Modifier.padding(start = 16.dp))
+                }
+                error != null -> Text(error!!, color = MaterialTheme.colorScheme.error)
+                else -> Text(result ?: "Done")
+            }
+        },
+        confirmButton = {
+            if (progress == null) TextButton(onDismiss) { Text("Done") }
+        }
+    )
+}
+
+@Composable
+private fun ApkFunctionRow(label: String, icon: androidx.compose.ui.graphics.vector.ImageVector, action: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().clickable { action() }
+            .padding(horizontal = 20.dp, vertical = 15.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(icon, null, Modifier.size(22.dp), tint = MaterialTheme.colorScheme.primary)
+        Spacer(Modifier.width(16.dp))
+        Text(label, style = MaterialTheme.typography.bodyLarge)
+    }
+}
+
+@Composable
+private fun ApkInfoRow(label: String, value: String) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
+        Text(
+            label,
+            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
+            modifier = Modifier.width(128.dp)
+        )
+        Text(
+            value,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.weight(1f)
+        )
+    }
+}
+
+@Composable
+private fun SplitChoiceRow(label: String, action: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().clickable { action() }
+            .padding(vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        RadioButton(false, null)
+        Spacer(Modifier.width(14.dp))
+        Text(label, style = MaterialTheme.typography.bodyLarge)
     }
 }

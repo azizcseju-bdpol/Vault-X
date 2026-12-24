@@ -9,6 +9,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.RandomAccessFile
 import java.security.MessageDigest
 import java.util.zip.ZipFile
 import kotlin.coroutines.coroutineContext
@@ -48,6 +49,25 @@ data class ApkInspect(
     val targetSdk: Int,
     val signatureSha256: String?,
     val permissions: Set<String>
+)
+
+
+/** What the MT Manager-style APK tap popup shows for one .apk file. */
+data class ApkPopupInfo(
+    val file: File,
+    val label: String,
+    val pkg: String?,
+    val versionName: String,
+    val versionCode: Long,
+    val size: Long,
+    /** e.g. "V1 + V2 + V3", or "Not signed" / "Unknown". */
+    val signatureSchemes: String,
+    /** Heuristic only: "No protection detected" or the packer marker found. Never a guarantee. */
+    val protection: String,
+    val minSdk: Int,
+    val targetSdk: Int,
+    /** Version name of the same package already installed, if any. */
+    val installedVersion: String?
 )
 
 /**
@@ -472,5 +492,123 @@ object ApkTools {
         } finally {
             if (bundle) target?.delete()
         }
+    }
+
+    // ---- APK tap popup info (signature schemes + protection heuristic) ----
+
+    /**
+     * Signature schemes present in [apk], read directly from the file:
+     * V1 = JAR signing entries under META-INF, V2/V3/V3.1 = block IDs in the
+     * APK Signing Block. This only reports which schemes are present; it does
+     * not cryptographically verify them (Android does that at install time).
+     */
+    fun signatureSchemes(apk: File): String {
+        var v1 = false
+        runCatching {
+            ZipFile(apk).use { zip ->
+                val names = zip.entries().toList().map { it.name.uppercase() }
+                v1 = names.any { it == "META-INF/MANIFEST.MF" } &&
+                    names.any { it.startsWith("META-INF/") && (it.endsWith(".RSA") || it.endsWith(".DSA") || it.endsWith(".EC")) }
+            }
+        }
+        var v2 = false; var v3 = false; var v31 = false
+        runCatching {
+            RandomAccessFile(apk, "r").use { raf ->
+                val len = raf.length()
+                if (len < 32) return@runCatching
+                // Footer: signing-block size (8 bytes LE) + magic "APK Sig Block 42" (16 bytes),
+                // sitting immediately before the ZIP End Of Central Directory record. The EOCD is
+                // not always at len-22 (ZIP comment), so scan back for the magic instead.
+                val magic = "APK Sig Block 42".toByteArray(Charsets.US_ASCII)
+                val scan = minOf(len, 66000L).toInt()
+                val tail = ByteArray(scan)
+                raf.seek(len - scan); raf.readFully(tail)
+                var magicAt = -1
+                for (i in tail.size - magic.size downTo 0) {
+                    if (magic.indices.all { tail[i + it] == magic[it] }) { magicAt = i; break }
+                }
+                if (magicAt < 8) return@runCatching
+                fun le64(off: Int): Long { var v = 0L; for (i in 7 downTo 0) v = (v shl 8) or (tail[off + i].toLong() and 0xFF); return v }
+                val blockSize = le64(magicAt - 8)
+                val footerAbs = (len - scan) + magicAt - 8   // absolute offset of the trailing size field
+                val blockStart = footerAbs - blockSize
+                if (blockSize <= 24 || blockStart < 0) return@runCatching
+                // Pairs between the leading size field and the trailing size field:
+                // each pair is length (8 LE, includes the 4-byte ID) + ID (4 LE) + value.
+                var pos = blockStart + 8
+                val end = footerAbs
+                val buf = ByteArray(12)
+                while (pos + 12 <= end) {
+                    raf.seek(pos); raf.readFully(buf)
+                    var pairLen = 0L; for (i in 7 downTo 0) pairLen = (pairLen shl 8) or (buf[i].toLong() and 0xFF)
+                    var id = 0; for (i in 11 downTo 8) id = (id shl 8) or (buf[i].toInt() and 0xFF)
+                    when (id) {
+                        0x7109871a -> v2 = true
+                        0xf05368c0.toInt() -> v3 = true
+                        0x1b93ad61 -> v31 = true
+                    }
+                    if (pairLen < 4) break
+                    pos += 8 + pairLen
+                }
+            }
+        }
+        val parts = listOfNotNull(
+            if (v1) "V1" else null, if (v2) "V2" else null,
+            if (v3) "V3" else null, if (v31) "V3.1" else null
+        )
+        return if (parts.isEmpty()) "Not signed" else parts.joinToString(" + ")
+    }
+
+    // Native library / asset markers of well-known APK packers (protectors).
+    private val PACKER_MARKERS = listOf(
+        "libjiagu" to "360 Jiagu", "libsecexe" to "Bangcle", "libsecmain" to "Bangcle",
+        "libdexhelper" to "DexProtector", "libshell" to "Tencent Legu",
+        "libtup" to "Tencent", "libexecmain" to "Ijiami", "libijm" to "Ijiami",
+        "libchaosvmp" to "Naga", "libvdog" to "Virbox", "libnesec" to "NetEase YiDun",
+        "libnqshield" to "NQ Shield", "libapkprotect" to "APKProtect",
+        "libddog" to "Virbox", "libprotect" to "Unknown packer"
+    )
+
+    /** Heuristic packer check from entry names only; absence of a marker is not proof of no protection. */
+    fun protectionOf(apk: File): String = runCatching {
+        ZipFile(apk).use { zip ->
+            val names = zip.entries().toList().map { it.name.lowercase() }
+            for ((marker, label) in PACKER_MARKERS) {
+                if (names.any { it.contains(marker) }) return@use "Protected ($label)"
+            }
+            "No protection detected"
+        }
+    }.getOrDefault("Unknown")
+
+    /** Info for the APK tap popup: archive info + schemes + protection + installed version. */
+    suspend fun popupInfo(ctx: Context, file: File): ApkPopupInfo = withContext(Dispatchers.IO) {
+        val pm = ctx.packageManager
+        val p = runCatching {
+            if (Build.VERSION.SDK_INT >= 33)
+                pm.getPackageArchiveInfo(file.path, PackageManager.PackageInfoFlags.of(0L))
+            else @Suppress("DEPRECATION") pm.getPackageArchiveInfo(file.path, 0)
+        }.getOrNull()
+        p?.applicationInfo?.let { it.sourceDir = file.path; it.publicSourceDir = file.path }
+        val pkg = p?.packageName
+        ApkPopupInfo(
+            file = file,
+            label = p?.applicationInfo?.let { runCatching { it.loadLabel(pm).toString() }.getOrNull() }
+                ?: file.nameWithoutExtension,
+            pkg = pkg,
+            versionName = p?.versionName.orEmpty(),
+            versionCode = p?.let { versionCodeOf(it) } ?: 0L,
+            size = file.length(),
+            signatureSchemes = signatureSchemes(file),
+            protection = protectionOf(file),
+            minSdk = p?.applicationInfo?.minSdkVersion ?: 0,
+            targetSdk = p?.applicationInfo?.targetSdkVersion ?: 0,
+            installedVersion = pkg?.let {
+                runCatching {
+                    if (Build.VERSION.SDK_INT >= 33)
+                        pm.getPackageInfo(it, PackageManager.PackageInfoFlags.of(0L)).versionName
+                    else @Suppress("DEPRECATION") pm.getPackageInfo(it, 0).versionName
+                }.getOrNull()
+            }
+        )
     }
 }

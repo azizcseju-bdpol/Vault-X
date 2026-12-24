@@ -8,6 +8,7 @@ import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -130,7 +131,7 @@ fun SettingsScreen(nav: NavController) {
     // Channels that scheduled backup uploads to, and the folders of each one (stored in the upload database).
     val targets by sl.db.targetDao().all().collectAsState(emptyList())
     val targetFolders by sl.db.targetDao().allFolders().collectAsState(emptyList())
-    val uploadDelay by s.uploadDelay.collectAsState("off")
+    val uploadDelay by s.uploadDelay.collectAsState("5s")
     val tunnelProto by s.tunnelProtocol.collectAsState("http2")
     val splitSize by s.splitSize.collectAsState("auto")
     val savedDomain by s.cfDomain.collectAsState("")
@@ -273,6 +274,7 @@ fun SettingsScreen(nav: NavController) {
                     }
                 }) { Text("Save & test") }
             } else {
+                VxRedWarning("Warning: TDLib logs in as your own Telegram account. Never share your API hash or login code.")
                 Text("Uses your own Telegram account (files up to 2 GB). Get API ID and API hash once from my.telegram.org → API development tools.", style = MaterialTheme.typography.bodySmall)
                 OutlinedTextField(tdId, { tdId = it.filter(Char::isDigit) }, label = { Text("API ID") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 OutlinedTextField(tdHash, { tdHash = it }, label = { Text("API hash") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
@@ -309,10 +311,12 @@ fun SettingsScreen(nav: NavController) {
                 "Waits between two files so Telegram does not answer with a flood wait. If Telegram still asks for a pause, Vault X waits exactly that long and retries the file.",
                 style = MaterialTheme.typography.bodySmall
             )
-            DelayPicker(uploadDelay) { v -> scope.launch { s.setUploadDelay(v) } }
+            VxRedWarning("Warning: with no pause, Telegram flood waits can block uploads for a long time. 5s is the safe default.")
+            FloodDelayPicker(uploadDelay) { v -> scope.launch { s.setUploadDelay(v) } }
         }
 
         Section("Custom domain (Cloudflare)") {
+            VxRedWarning("Warning: a domain link is public to anyone who has it, and the tokens below control your Cloudflare tunnel. Never share them.")
             Text(
                 "Optional. With a domain on Cloudflare, share links look like https://random.yourdomain.com and stay stable. " +
                     "Without it, “Free temporary” links (random trycloudflare.com address) are used. You choose per link when you create it.",
@@ -454,6 +458,7 @@ fun SettingsScreen(nav: NavController) {
                     }
                 }
             }
+            VxRedWarning("Warning: Root / Shizuku gives Vault X system-level file access. Deleting system or app files there can break apps or Android.")
             Text(
                 "Android 11+ hides Android/data and Android/obb from every normal app. With Root or Shizuku, Vault X can list, open, copy, " +
                     "rename and delete files there (a Android/data shortcut appears on the Files screen). Only turn this on if you know what you are changing.",
@@ -530,5 +535,45 @@ fun SettingsScreen(nav: NavController) {
             Text("t.me/Parad0x1905006", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
         }
         Spacer(Modifier.height(40.dp))
+    }
+}
+
+
+/**
+ * Pause between two Telegram uploads: off, 3s, 5s (default on first connect), 10s, 40s, 5m, 1h,
+ * or a custom value like 40s, 5m, 1h (max 24h). Kept here so the 5s preset is always offered.
+ */
+@Composable
+private fun FloodDelayPicker(current: String, onApply: (String) -> Unit) {
+    val presets = listOf("off", "3s", "5s", "10s", "40s", "5m", "1h")
+    var custom by remember(current) { mutableStateOf(if (current in presets) "" else current) }
+    val bad = custom.isNotBlank() && com.dparadox.vaultx.work.Intervals.parseSeconds(custom) == null
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            presets.forEach { preset ->
+                FilterChip(
+                    current == preset,
+                    { onApply(preset) },
+                    label = { Text(if (preset == "5s") "5s (recommended)" else preset) }
+                )
+            }
+        }
+        Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(
+                custom, { custom = it.trim() }, singleLine = true, isError = bad, modifier = Modifier.weight(1f),
+                label = { Text("Custom delay") },
+                supportingText = { Text(if (bad) "Use a number + s, m or h (max 24h)." else "Examples: 40s, 5m, 1h") }
+            )
+            FilledTonalButton(
+                { onApply(custom.lowercase()) },
+                enabled = custom.isNotBlank() && !bad,
+                modifier = Modifier.padding(top = 8.dp)
+            ) { Text("Set") }
+        }
+        Text(
+            "Now: ${com.dparadox.vaultx.work.Intervals.describeSeconds(current)}",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.outline
+        )
     }
 }

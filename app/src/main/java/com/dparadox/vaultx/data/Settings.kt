@@ -127,8 +127,13 @@ class Settings(private val ctx: Context) {
     /** "chatId|messageId" of the last pinned database backup, so the next one can replace its pin. */
     val dbLastMsg = f(K.dbLastMsg, "");                 suspend fun setDbLastMsg(v: String) = p(K.dbLastMsg, v)
 
-    /** Pause between two Telegram uploads (flood-wait protection): "off", "3s", "40s", "5m", "1h" ... */
-    val uploadDelay = f(K.uploadDelay, "off");          suspend fun setUploadDelay(v: String) = p(K.uploadDelay, v.trim().lowercase())
+    /**
+     * Pause between two Telegram uploads (flood-wait protection): "off", "3s", "5s", "40s", "5m", "1h" ...
+     * Default is "5s": a fresh install / first Telegram connect starts with 5s selected. The default only
+     * applies while the key was never written, so a user who explicitly picked a value (including "off")
+     * keeps that value; changing it later in Settings writes the key and wins over this default.
+     */
+    val uploadDelay = f(K.uploadDelay, "5s");          suspend fun setUploadDelay(v: String) = p(K.uploadDelay, v.trim().lowercase())
 
     /** Part size for big files: "auto" (the largest a message can carry), or e.g. "100mb", "500mb", "1gb". */
     val splitSize = f(K.splitSize, "auto");             suspend fun setSplitSize(v: String) = p(K.splitSize, v.trim().lowercase())

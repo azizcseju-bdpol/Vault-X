@@ -48,12 +48,17 @@ object ZipTools {
      * Copies the selected files/folders out of the zip into [dest]. Each selected item keeps its own name
      * (renamed with " (1)" etc. if it already exists). Returns the number of files written.
      */
-    fun extractSelected(zip: File, selected: Collection<String>, dest: File): Int {
+    fun extractSelected(zip: File, selected: Collection<String>, dest: File, progress: FileOps.Progress? = null): Int {
         dest.mkdirs()
         var count = 0
         val tops = selected.associateWith { sel -> FileOps.unique(dest, sel.substringAfterLast('/')).name }
         ZipFile(zip).use { z ->
-            for (e in z.entries().toList()) {
+            val entries = z.entries().toList()
+            val total = entries.filter { e -> !e.isDirectory && e.size > 0 && selected.any { matches(e.name, it) } }
+                .sumOf { it.size }
+            var done = 0L
+            progress?.report(0, total, zip.name)
+            for (e in entries) {
                 val sel = selected.firstOrNull { matches(e.name, it) } ?: continue
                 val parent = sel.substringBeforeLast('/', "")
                 val rel = (if (parent.isEmpty()) e.name else e.name.removePrefix("$parent/"))
@@ -61,23 +66,39 @@ object ZipTools {
                 val t = safe(dest, newRel)
                 if (e.isDirectory) t.mkdirs() else {
                     t.parentFile?.mkdirs()
-                    z.getInputStream(e).use { i -> t.outputStream().use { o -> i.copyTo(o) } }
+                    try {
+                        z.getInputStream(e).buffered().use { i ->
+                            t.outputStream().buffered().use { o ->
+                                val buf = ByteArray(128 * 1024)
+                                while (true) {
+                                    val r = i.read(buf); if (r < 0) break
+                                    o.write(buf, 0, r); done += r
+                                    progress?.report(done, total, t.name)
+                                }
+                            }
+                        }
+                    } catch (ex: Exception) { t.delete(); throw ex }
                     count++
                 }
             }
+            progress?.report(total, total, zip.name)
         }
         return count
     }
 
     /** Rewrites the zip: entries are renamed via [rename] (null = keep) or dropped when [drop] says so. */
-    private fun rewrite(zip: File, drop: (String) -> Boolean, rename: (String) -> String?) {
+    private fun rewrite(zip: File, drop: (String) -> Boolean, progress: FileOps.Progress? = null, rename: (String) -> String?) {
         val tmp = File(zip.parentFile, zip.name + ".tmp")
         try {
             ZipFile(zip).use { z ->
                 ZipOutputStream(tmp.outputStream().buffered()).use { out ->
                     z.comment?.let { out.setComment(it) }
                     val seen = HashSet<String>()
-                    for (e in z.entries().toList()) {
+                    val entries = z.entries().toList()
+                    val total = entries.filter { !it.isDirectory && it.size > 0 && !drop(it.name) }.sumOf { it.size }
+                    var done = 0L
+                    progress?.report(0, total, zip.name)
+                    for (e in entries) {
                         if (drop(e.name)) continue
                         val newName = rename(e.name) ?: e.name
                         require(seen.add(newName)) { "Duplicate name in zip: $newName" }
@@ -87,7 +108,14 @@ object ZipTools {
                             ne.method = ZipEntry.STORED; ne.size = e.size; ne.compressedSize = e.size; ne.crc = e.crc
                         }
                         out.putNextEntry(ne)
-                        if (!e.isDirectory) z.getInputStream(e).use { it.copyTo(out) }
+                        if (!e.isDirectory) z.getInputStream(e).buffered().use { i ->
+                            val buf = ByteArray(128 * 1024)
+                            while (true) {
+                                val r = i.read(buf); if (r < 0) break
+                                out.write(buf, 0, r); done += r
+                                progress?.report(done, total, e.name.substringAfterLast('/'))
+                            }
+                        }
                         out.closeEntry()
                     }
                 }
@@ -100,17 +128,17 @@ object ZipTools {
     }
 
     /** Renames a file or folder inside the zip. [newName] is only the last part, no slashes. */
-    fun rename(zip: File, path: String, newName: String) {
+    fun rename(zip: File, path: String, newName: String, progress: FileOps.Progress? = null) {
         require(newName.isNotBlank() && !newName.contains('/')) { "Invalid name" }
         val parent = path.substringBeforeLast('/', "")
         val newPath = if (parent.isEmpty()) newName else "$parent/$newName"
         val exists = list(zip).any { matches(it.name, newPath) }
         require(!exists) { "\"$newName\" already exists here" }
-        rewrite(zip, { false }) { name -> if (matches(name, path)) newPath + name.removePrefix(path) else null }
+        rewrite(zip, { false }, progress) { name -> if (matches(name, path)) newPath + name.removePrefix(path) else null }
     }
 
     /** Removes the selected files/folders from the zip (used after a "move out of zip"). */
-    fun remove(zip: File, selected: Collection<String>) {
-        rewrite(zip, { name -> selected.any { matches(name, it) } }) { null }
+    fun remove(zip: File, selected: Collection<String>, progress: FileOps.Progress? = null) {
+        rewrite(zip, { name -> selected.any { matches(name, it) } }, progress) { null }
     }
 }

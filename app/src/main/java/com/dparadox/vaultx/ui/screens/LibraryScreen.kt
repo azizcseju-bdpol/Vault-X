@@ -39,6 +39,7 @@ import com.dparadox.vaultx.ui.MainViewModel
 import com.dparadox.vaultx.ui.LocalPicker
 import com.dparadox.vaultx.ui.PickerBar
 import com.dparadox.vaultx.ui.openFile
+import com.dparadox.vaultx.work.FileOpProgress
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -188,21 +189,33 @@ fun LibraryScreen(key: String, nav: NavController, main: MainViewModel) {
     var infoFile by remember { mutableStateOf<File?>(null) }
     var extractToFile by remember { mutableStateOf<File?>(null) }
     var compressing by remember { mutableStateOf<List<File>?>(null) }
+    var apkInfoFile by remember { mutableStateOf<File?>(null) }
+    var splitApkFile by remember { mutableStateOf<File?>(null) }
+    var privInstallFile by remember { mutableStateOf<File?>(null) }
 
-    /** Runs a file operation off the main thread. [block] returns the paths MediaStore should rescan. */
-    fun runOp(ok: String, block: () -> List<String>) {
+    /**
+     * Runs a file operation off the main thread. [block] returns the paths MediaStore should rescan.
+     * With [opTitle] set, the operation also gets a progress notification with Cancel, and the
+     * block receives the reporter to pass into FileOps (null for instant operations like rename).
+     */
+    fun runOp(ok: String, opTitle: String? = null, block: (FileOpProgress.Reporter?) -> List<String>) {
         scope.launch {
             busy = true
-            val r = withContext(Dispatchers.IO) { runCatching(block) }
+            val r = withContext(Dispatchers.IO) {
+                runCatching {
+                    if (opTitle == null) block(null)
+                    else FileOpProgress.run(ctx, opTitle, ok) { reporter -> block(reporter) }
+                }
+            }
             r.getOrNull()?.let { scanMedia(ctx, it) }
             busy = false; selected = emptySet(); tick++
             android.widget.Toast.makeText(ctx, r.fold({ ok }, { "Failed: ${it.message}" }), android.widget.Toast.LENGTH_SHORT).show()
         }
     }
-    fun extractInto(f: File, dir: File) = runOp("Extracted") {
+    fun extractInto(f: File, dir: File) = runOp("Extracted ${f.name}", "Extracting") { reporter ->
         val base = f.name.removeSuffix(".tar.gz").removeSuffix(".tgz").substringBeforeLast('.')
         val out = FileOps.unique(dir, base)
-        FileOps.extract(f, out)
+        FileOps.extract(f, out, reporter)
         out.walkTopDown().filter { it.isFile }.map { it.path }.take(200).toList()
     }
     val storageRoot = remember { Environment.getExternalStorageDirectory() }
@@ -276,7 +289,14 @@ fun LibraryScreen(key: String, nav: NavController, main: MainViewModel) {
                 }
             }
             if (loading || busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-            val open: (File) -> Unit = { if (picker != null) { if (picker.multiple) toggle(it) else picker.pick(listOf(it)) } else openFile(ctx, nav, it, files) }
+            val open: (File) -> Unit = { f ->
+                when {
+                    picker != null -> if (picker.multiple) toggle(f) else picker.pick(listOf(f))
+                    com.dparadox.vaultx.data.files.ApkSplitMerge.isBundle(f) -> splitApkFile = f
+                    f.extension.equals("apk", true) -> apkInfoFile = f
+                    else -> openFile(ctx, nav, f, files)
+                }
+            }
             when {
                 folderPath != null -> FileCollection(visible, spec, loading, selected, open, ::toggle)
                 tab == 0 -> FolderList(folders, loading, { openFolder = it.path }) { g ->
@@ -298,20 +318,38 @@ fun LibraryScreen(key: String, nav: NavController, main: MainViewModel) {
     transfer?.let { (isMove, fs) ->
         FolderPickerDialog(fs.firstOrNull()?.parentFile ?: storageRoot, storageRoot, { transfer = null }) { dest ->
             transfer = null
-            runOp(if (isMove) "Moved ${fs.size} item(s) to ${dest.path}" else "Copied ${fs.size} item(s) to ${dest.path}") {
+            runOp(
+                if (isMove) "Moved ${fs.size} item(s) to ${dest.path}" else "Copied ${fs.size} item(s) to ${dest.path}",
+                if (isMove) "Moving" else "Copying"
+            ) { reporter ->
                 val touched = mutableListOf<String>()
-                fs.forEach { f ->
+                val weights = fs.map { FileOps.size(it).coerceAtLeast(1L) }
+                val total = weights.sum()
+                var base = 0L
+                fs.forEachIndexed { i, f ->
                     require(!(f.isDirectory && (dest.canonicalPath == f.canonicalPath || dest.canonicalPath.startsWith(f.canonicalPath + File.separator)))) { "Cannot put a folder into itself" }
-                    if (isMove && f.parentFile?.canonicalPath == dest.canonicalPath) return@forEach
-                    val t = FileOps.unique(dest, f.name)
-                    if (isMove) FileOps.moveTo(f, t) else FileOps.copyTo(f, t)
-                    touched += t.path
-                    if (isMove) touched += f.path
+                    if (!(isMove && f.parentFile?.canonicalPath == dest.canonicalPath)) {
+                        val t = FileOps.unique(dest, f.name)
+                        val sub = reporter?.sub(base, weights[i], total)
+                        if (isMove) FileOps.moveTo(f, t, sub, weights[i]) else FileOps.copyTo(f, t, sub, weights[i])
+                        touched += t.path
+                        if (isMove) touched += f.path
+                    }
+                    base += weights[i]
+                    reporter?.report(base, total, f.name)
                 }
                 touched
             }
         }
     }
+    apkInfoFile?.let { f -> ApkInfoDialog(f, { apkInfoFile = null }, { android.widget.Toast.makeText(ctx, it, android.widget.Toast.LENGTH_SHORT).show() },
+        { apkInfoFile = null; signApkFile = it }, { file, _, _ -> apkInfoFile = null; cloneApkFile = file },
+        { apkInfoFile = null; downgradeApkFile = it }, { apkInfoFile = null; nav.navigate("apkcontents/" + com.dparadox.vaultx.ui.Nav.enc(it.path)) },
+        { apkInfoFile = null; privInstallFile = it }, { apkInfoFile = null; infoFile = it }) }
+    splitApkFile?.let { f -> SplitOpenDialog(f, { splitApkFile = null },
+        { splitApkFile = null; nav.navigate("apkcontents/" + com.dparadox.vaultx.ui.Nav.enc(it.path)) },
+        { splitApkFile = null; mergeApkFile = it }) }
+    privInstallFile?.let { f -> PrivilegedInstallDialog(f) { privInstallFile = null } }
     cloneApkFile?.let { f -> CloneApkDialog(CloneSource(f, false, f.nameWithoutExtension, null)) { cloneApkFile = null } }
     signApkFile?.let { f -> SignApkDialog(f) { signApkFile = null } }
     downgradeApkFile?.let { f -> DowngradeApkDialog(f, onDismiss = { downgradeApkFile = null }) }
@@ -334,10 +372,10 @@ fun LibraryScreen(key: String, nav: NavController, main: MainViewModel) {
     compressing?.let { fs ->
         CompressDialog({ compressing = null }) { fmt, name ->
             compressing = null
-            runOp("Compressed") {
+            runOp("Compressed to $name.$fmt", "Compressing") { reporter ->
                 val dir = fs.first().parentFile ?: storageRoot
                 val out = FileOps.unique(dir, "$name.$fmt")
-                FileOps.compress(fs, out, fmt)
+                FileOps.compress(fs, out, fmt, reporter)
                 listOf(out.path)
             }
         }
@@ -351,7 +389,32 @@ fun LibraryScreen(key: String, nav: NavController, main: MainViewModel) {
         scope.launch {
             busy = true
             val err = withContext(Dispatchers.IO) {
-                fs.mapNotNull { f -> runCatching { if (permanent) sl.trash.deleteNow(f) else sl.trash.trash(f) }.exceptionOrNull()?.message }.firstOrNull()
+                runCatching {
+                    FileOpProgress.run(ctx, if (permanent) "Deleting" else "Moving to recycle bin",
+                        if (permanent) "Deleted ${fs.size} item(s)" else "Moved ${fs.size} item(s) to recycle bin") { reporter ->
+                        val weights = fs.map { FileOps.size(it).coerceAtLeast(1L) }
+                        val total = weights.sum()
+                        var base = 0L
+                        var firstError: String? = null
+                        fs.forEachIndexed { i, f ->
+                            reporter.check(f.name)
+                            val sub = reporter.sub(base, weights[i], total)
+                            val e = runCatching {
+                                kotlinx.coroutines.runBlocking {
+                                    if (permanent) sl.trash.deleteNow(f, sub) else sl.trash.trash(f, sub, weights[i])
+                                }
+                            }.exceptionOrNull()
+                            // Cancel must stop the whole batch, not be recorded as one item's error.
+                            if (e is FileOps.OpCancelled) throw e
+                            if (firstError == null) firstError = e?.message
+                            base += weights[i]
+                            reporter.report(base, total, f.name)
+                        }
+                        // Partial failure must not post a "Deleted" completion notification.
+                        firstError?.let { error(it) }
+                        null
+                    }
+                }.getOrElse { it.message }
             }
             runCatching { scanMedia(ctx, fs.map { it.path }) }
             busy = false; tick++

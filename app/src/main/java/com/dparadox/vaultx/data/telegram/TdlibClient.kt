@@ -30,7 +30,7 @@ import kotlin.coroutines.resumeWithException
  * Needs api_id + api_hash from https://my.telegram.org (entered once in Settings) and a one-time phone login.
  * Empty Chat ID = "Saved Messages".
  */
-private const val TDLIB_DATA_VERSION = "1.8.61"
+private const val TDLIB_DATA_VERSION = "1.8.72"
 
 class TdlibClient(private val ctx: Context, private val settings: Settings) : TgBackend {
     enum class Step { IDLE, STARTING, WAIT_PHONE, WAIT_CODE, WAIT_PASSWORD, READY }
@@ -262,7 +262,7 @@ class TdlibClient(private val ctx: Context, private val settings: Settings) : Tg
             val key = com.dparadox.vaultx.data.chatKey(chatId.ifBlank { settings.tgChat.first() })
             val text = (caption ?: file.name).take(1000)
             val content = TdApi.InputMessageDocument().apply {
-                document = TdApi.InputFileLocal(file.path)
+                document = TdApi.InputDocument(TdApi.InputFileLocal(file.path), null, false)
                 this.caption = TdApi.FormattedText(text, emptyArray<TdApi.TextEntity>())
             }
             val temp = call(TdApi.SendMessage().apply { this.chatId = target; inputMessageContent = content }) as TdApi.Message
@@ -310,31 +310,41 @@ class TdlibClient(private val ctx: Context, private val settings: Settings) : Tg
     }
 
     /** Every document / video / audio message of the destination chat, newest first. */
-    override suspend fun listRemote(): Result<List<RemoteFile>> = withContext(Dispatchers.IO) {
+    override suspend fun listRemote(chatId: String): Result<List<RemoteFile>> = withContext(Dispatchers.IO) {
         runCatching {
             ready()
-            val chat = resolveChat()
-            val key = com.dparadox.vaultx.data.chatKey(settings.tgChat.first())
+            val chat = resolveChat(chatId)
+            val key = com.dparadox.vaultx.data.chatKey(chatId.ifBlank { settings.tgChat.first() })
             val out = ArrayList<RemoteFile>()
             var from = 0L
             var emptyRuns = 0
             var rounds = 0
+            var seen = 0
+            var total = -1
+            var complete = false
             while (rounds++ < 500) {
                 val res = call(TdApi.GetChatHistory().apply {
-                    chatId = chat; fromMessageId = from; offset = 0; limit = 100; onlyLocal = false
+                    this.chatId = chat; fromMessageId = from; offset = 0; limit = 100; onlyLocal = false
                 }) as TdApi.Messages
+                if (total < 0) total = res.totalCount
                 val msgs = res.messages?.filterNotNull().orEmpty()
                 if (msgs.isEmpty()) {
+                    if (total > 0 && seen == 0) throw java.io.IOException("Telegram history is still loading; refresh again in a moment. Nothing was removed.")
                     // TDLib may answer with nothing while it is still loading from the server: ask once more.
-                    if (++emptyRuns >= 2) break
+                    if (++emptyRuns >= 2) { complete = true; break }
                     kotlinx.coroutines.delay(400)
                     continue
                 }
                 emptyRuns = 0
+                seen += msgs.size
                 msgs.forEach { m -> remoteOf(m, chat)?.let { out += it.copy(chatId = key) } }
-                from = msgs.last().id
+                val next = msgs.last().id
+                if (next == from) { complete = true; break }
+                from = next
+                if (total in 1..seen) { complete = true; break }
             }
-            out
+            if (!complete) throw java.io.IOException("Telegram history is too large to refresh safely; nothing was removed.")
+            out.distinctBy { it.messageId }
         }
     }
 

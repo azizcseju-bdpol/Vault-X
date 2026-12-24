@@ -5,13 +5,17 @@ package com.dparadox.vaultx.ui.screens
 import com.dparadox.vaultx.ui.components.VxSwitch
 
 import android.os.Environment
+import androidx.activity.compose.BackHandler
 import android.widget.Toast
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.dparadox.vaultx.ServiceLocator
@@ -19,6 +23,7 @@ import com.dparadox.vaultx.security.EncKeyring
 import com.dparadox.vaultx.security.KeystoreFile
 import com.dparadox.vaultx.security.VxCrypt
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -28,6 +33,39 @@ import java.io.File
 private fun saveKeystoreCopy(e: EncKeyring.Entry): File {
     val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "VaultX_Keystore").apply { mkdirs() }
     return File(dir, "vaultx-${e.kid}${KeystoreFile.EXT}").also { it.writeText(e.wrapped) }
+}
+
+
+/** Locked 10-second warning gate shown before encrypted upload can be turned ON anywhere. */
+@Composable
+internal fun EncryptedCountdownDialog(onDismiss: () -> Unit, onConfirm: () -> Unit) {
+    var countdown by remember { mutableIntStateOf(10) }
+    BackHandler(enabled = countdown > 0) { }
+    LaunchedEffect(Unit) {
+        countdown = 10
+        while (countdown > 0) { delay(1000); countdown-- }
+    }
+    AlertDialog(
+        onDismissRequest = { if (countdown == 0) onDismiss() },
+        title = { Text("Encrypted upload") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    "WARNING: If you lose the keystore file or password, restore will NEVER be possible.",
+                    color = Color.Red, fontWeight = FontWeight.ExtraBold,
+                    fontStyle = FontStyle.Italic, style = MaterialTheme.typography.titleLarge
+                )
+                if (countdown > 0) {
+                    Text("Read this carefully. You can continue in $countdown s.", style = MaterialTheme.typography.bodyMedium)
+                    LinearProgressIndicator(progress = { (10 - countdown) / 10f }, modifier = Modifier.fillMaxWidth())
+                }
+            }
+        },
+        confirmButton = {
+            if (countdown == 0) TextButton(onConfirm) { Text("I understand, turn on") }
+        },
+        dismissButton = { TextButton(onDismiss, enabled = countdown == 0) { Text("Cancel") } }
+    )
 }
 
 /**
@@ -44,6 +82,9 @@ internal fun EncryptedUploadControls(sl: ServiceLocator) {
     val ring by s.encRing.collectAsState(EncKeyring.EMPTY)
     val active = ring.activeEntry()
     var createDialog by remember { mutableStateOf(false) }
+    // Turning encrypted upload ON always goes through a locked 10-second warning countdown first.
+    var countdownDialog by remember { mutableStateOf(false) }
+    var countdown by remember { mutableIntStateOf(10) }
     var importText by remember { mutableStateOf<String?>(null) }
 
     fun toast(t: String) = Toast.makeText(ctx, t, Toast.LENGTH_LONG).show()
@@ -69,12 +110,16 @@ internal fun EncryptedUploadControls(sl: ServiceLocator) {
         Text("Encrypt every upload", Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
         VxSwitch(enabled, { on ->
             if (!on) {
+                // Turning OFF needs no countdown.
                 scope.launch { s.setEncEnabled(false) }
                 toast("New uploads are not encrypted. Files uploaded before stay encrypted, so keep your keystore file.")
-            } else if (ring.activeKey() == null) createDialog = true
-            else scope.launch { s.setEncEnabled(true) }
+            } else {
+                countdown = 10
+                countdownDialog = true
+            }
         })
     }
+    VxRedWarning("Warning: if the keystore file or its password is lost, encrypted uploads can never be restored.")
     Text(
         "Every file (and every part of a big file) is encrypted on your phone with AES-256 before it goes to Telegram, " +
             "and is uploaded as name.ext.vxenc. File names stay visible in the channel; the content does not. " +
@@ -104,6 +149,56 @@ internal fun EncryptedUploadControls(sl: ServiceLocator) {
             "After that, restoring encrypted files decrypts them automatically and saves them as normal files.",
         style = MaterialTheme.typography.bodySmall
     )
+
+    if (countdownDialog) {
+        // Locked for the full 10 seconds: back is consumed, outside tap / dismiss does nothing,
+        // Cancel is disabled and there is no enable button until the countdown reaches zero.
+        BackHandler(enabled = countdown > 0) { /* consume back during the countdown */ }
+        LaunchedEffect(countdownDialog) {
+            countdown = 10
+            while (countdown > 0) {
+                delay(1000)
+                countdown--
+            }
+        }
+        AlertDialog(
+            onDismissRequest = { if (countdown == 0) countdownDialog = false },
+            title = { Text("Encrypted upload") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        "WARNING: If you lose the keystore file or password, restore will NEVER be possible.",
+                        color = Color.Red,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontStyle = FontStyle.Italic,
+                        style = MaterialTheme.typography.titleLarge
+                    )
+                    if (countdown > 0) {
+                        Text(
+                            "Read this carefully. You can continue in $countdown s.",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        LinearProgressIndicator(
+                            progress = { (10 - countdown) / 10f },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                if (countdown == 0) {
+                    TextButton({
+                        countdownDialog = false
+                        if (ring.activeKey() == null) createDialog = true
+                        else scope.launch { s.setEncEnabled(true); toast("Encrypted upload is on. Keep your keystore file and password safe.") }
+                    }) { Text("I understand, turn on") }
+                }
+            },
+            dismissButton = {
+                TextButton({ countdownDialog = false }, enabled = countdown == 0) { Text("Cancel") }
+            }
+        )
+    }
 
     if (createDialog) {
         var p1 by remember { mutableStateOf("") }

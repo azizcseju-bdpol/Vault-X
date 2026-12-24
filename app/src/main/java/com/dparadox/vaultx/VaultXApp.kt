@@ -62,7 +62,7 @@ class VaultXApp : Application(), ImageLoaderFactory {
         CrashLog.install(this)
         sl = ServiceLocator(this)
         // Channels + folders now live in the upload database: copy the old settings once.
-        sl.scope.launch(Dispatchers.IO) { runCatching { com.dparadox.vaultx.data.db.BackupTargets.ensureSeeded(sl) } }
+        sl.scope.launch(Dispatchers.IO) { runCatching { com.dparadox.vaultx.data.db.BackupTargets.ensureSeeded(sl) }; runCatching { com.dparadox.vaultx.work.CloudRefreshScheduler.apply(this@VaultXApp, sl.settings) } }
         val tdFlag = java.io.File(filesDir, "td_starting.flag")
         val tdWiped = java.io.File(filesDir, "td_wiped.flag")
         if (tdFlag.exists()) {
