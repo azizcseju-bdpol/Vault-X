@@ -89,8 +89,7 @@ private fun queryStore(ctx: Context, uri: Uri): List<File> {
         while (c.moveToNext() && out.size < 50_000) {
             val p = c.getString(i) ?: continue
             if (p.contains("/.") || p.contains("/Android/data/") || p.contains("/Android/obb/")) continue
-            val f = File(p)
-            if (f.exists()) out += f
+            out += File(p)   // trust MediaStore; stat-ing every row is what made this slow
         }
     }
     return out
@@ -129,8 +128,7 @@ private fun queryFiles(ctx: Context, exts: Set<String>, sinceMs: Long = 0, pathP
         while (c.moveToNext() && out.size < 50_000) {
             val p = c.getString(i) ?: continue
             if (p.contains("/.") || p.contains("/Android/data/") || p.contains("/Android/obb/")) continue
-            val f = File(p)
-            if (f.isFile) out += f
+            out += File(p)
         }
     }
     return out
@@ -143,7 +141,7 @@ private fun walk(exts: Set<String>): List<File> {
     root.walkTopDown()
         .onEnter { d ->
             val hidden = d != root && d.name.startsWith(".")
-            val appPrivate = d.parentFile == androidDir && (d.name == "data" || d.name == "obb")
+            val appPrivate = d == androidDir   // whole Android/ tree is app-private caches; skipping it bounds the walk
             !hidden && !appPrivate
         }
         .forEach { f ->
@@ -161,7 +159,7 @@ private fun walkRecent(days: Int = 30): List<File> {
     root.walkTopDown()
         .onEnter { d ->
             val hidden = d != root && d.name.startsWith(".")
-            val appPrivate = d.parentFile == androidDir && (d.name == "data" || d.name == "obb")
+            val appPrivate = d == androidDir   // whole Android/ tree is app-private caches; skipping it bounds the walk
             !hidden && !appPrivate
         }
         .forEach { f ->
@@ -170,7 +168,20 @@ private fun walkRecent(days: Int = 30): List<File> {
     return out.sortedByDescending { it.lastModified() }
 }
 
+internal fun mediaPermMissing(ctx: Context, kind: String): Boolean {
+    if (android.os.Build.VERSION.SDK_INT < 33) return false
+    val perm = when (kind) {
+        "images" -> android.Manifest.permission.READ_MEDIA_IMAGES
+        "video" -> android.Manifest.permission.READ_MEDIA_VIDEO
+        "audio" -> android.Manifest.permission.READ_MEDIA_AUDIO
+        else -> return false
+    }
+    return androidx.core.content.ContextCompat.checkSelfPermission(ctx, perm) !=
+        android.content.pm.PackageManager.PERMISSION_GRANTED
+}
+
 private suspend fun scan(ctx: Context, spec: LibSpec): List<File> = withContext(Dispatchers.IO) {
+    if (mediaPermMissing(ctx, spec.kind)) return@withContext emptyList()   // UI shows Grant prompt instead
     if (spec.kind == "recent") {
         val since = System.currentTimeMillis() - 30 * 86_400_000L
         val fast = runCatching { queryFiles(ctx, emptySet(), sinceMs = since) }.getOrDefault(emptyList())
@@ -196,7 +207,32 @@ private suspend fun scan(ctx: Context, spec: LibSpec): List<File> = withContext(
     var list: List<File> = if (uri != null) runCatching { queryStore(ctx, uri) }.getOrDefault(emptyList()) else emptyList()
     if (list.isEmpty() && spec.exts.isNotEmpty()) list = runCatching { queryFiles(ctx, spec.exts) }.getOrDefault(emptyList())
     if (list.isEmpty() && spec.exts.isNotEmpty()) list = runCatching { walk(spec.exts) }.getOrDefault(emptyList())
-    list.distinctBy { it.path }.sortedByDescending { it.lastModified() }
+    list.distinctBy { it.path }   // MediaStore rows already come DATE_MODIFIED DESC
+}
+
+
+/**
+ * Category results cache: memory first, then a small file in cacheDir.
+ * Entry shows cached files instantly; a background refresh replaces them.
+ * Refresh button / file ops force a rescan; otherwise refresh when >10 min old.
+ */
+private object LibCache {
+    private val mem = HashMap<String, Pair<Long, List<File>>>()
+    @Synchronized fun get(key: String): Pair<Long, List<File>>? = mem[key]
+    @Synchronized fun put(key: String, ts: Long, files: List<File>) { mem[key] = ts to files }
+    private fun file(ctx: Context, key: String): File {
+        val dir = File(ctx.cacheDir, "library-cache").apply { mkdirs() }
+        return File(dir, key.hashCode().toString() + ".txt")
+    }
+    fun load(ctx: Context, key: String): Pair<Long, List<File>>? = runCatching {
+        val lines = file(ctx, key).readLines()
+        if (lines.isEmpty()) null
+        else lines[0].toLong() to lines.drop(1).filter { it.isNotEmpty() }.map { File(it) }
+    }.getOrNull()
+    fun save(ctx: Context, key: String, ts: Long, files: List<File>) {
+        put(key, ts, files)
+        runCatching { file(ctx, key).writeText(ts.toString() + "\n" + files.joinToString("\n") { it.path }) }
+    }
 }
 
 private class FolderGroup(val path: String, val files: List<File>) {
@@ -219,14 +255,30 @@ fun LibraryScreen(key: String, nav: NavController, main: MainViewModel) {
     val selecting = selected.isNotEmpty()
     val picker = LocalPicker.current   // set when another app asked for a file
 
-    val files by produceState(emptyList<File>(), key, tick) {
-        loading = true
-        value = scan(ctx, spec)
-        loading = false
+    var files by remember(key) { mutableStateOf(LibCache.get(key)?.second ?: emptyList()) }
+    val mediaLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions()
+    ) { tick++ }
+    LaunchedEffect(key, tick) {
+        if (files.isEmpty()) {
+            val disk = withContext(Dispatchers.IO) { LibCache.load(ctx, key) }
+            if (disk != null) { LibCache.put(key, disk.first, disk.second); files = disk.second }
+        }
+        val ts = LibCache.get(key)?.first ?: 0L
+        val stale = System.currentTimeMillis() - ts > 10 * 60_000L
+        if (tick > 0 || stale || files.isEmpty()) {
+            loading = files.isEmpty()
+            val fresh = scan(ctx, spec)
+            if (fresh.isNotEmpty() || files.isEmpty()) {
+                files = fresh
+                withContext(Dispatchers.IO) { LibCache.save(ctx, key, System.currentTimeMillis(), fresh) }
+            }
+            loading = false
+        }
     }
     val folders = remember(files) {
         files.groupBy { it.parentFile?.path ?: "" }.map { FolderGroup(it.key, it.value) }
-            .sortedByDescending { g -> g.files.maxOfOrNull { it.lastModified() } ?: 0L }
+            .sortedByDescending { g -> g.files.firstOrNull()?.lastModified() ?: 0L }
     }
     val folderPath = openFolder
     val visible = remember(files, folderPath, tab) {
@@ -279,6 +331,15 @@ fun LibraryScreen(key: String, nav: NavController, main: MainViewModel) {
     }
     val storageRoot = remember { Environment.getExternalStorageDirectory() }
 
+    val grantMedia: () -> Unit = {
+        if (android.os.Build.VERSION.SDK_INT >= 33) mediaLauncher.launch(
+            arrayOf(
+                android.Manifest.permission.READ_MEDIA_IMAGES,
+                android.Manifest.permission.READ_MEDIA_VIDEO,
+                android.Manifest.permission.READ_MEDIA_AUDIO
+            )
+        )
+    }
     BackHandler(enabled = selecting || openFolder != null) { if (selecting) selected = emptySet() else openFolder = null }
 
     Scaffold(topBar = {
@@ -357,12 +418,12 @@ fun LibraryScreen(key: String, nav: NavController, main: MainViewModel) {
                 }
             }
             when {
-                folderPath != null -> FileCollection(visible, spec, loading, selected, open, ::toggle)
-                tab == 0 -> FolderList(folders, loading, { openFolder = it.path }) { g ->
+                folderPath != null -> FileCollection(visible, spec, loading, selected, open, ::toggle, grantMedia)
+                tab == 0 -> FolderList(folders, loading, spec.kind, grantMedia, { openFolder = it.path }) { g ->
                     // long press on a folder: open it with all its files selected
                     openFolder = g.path; selected = g.files.map { it.path }.toSet()
                 }
-                else -> FileCollection(files, spec, loading, selected, open, ::toggle)
+                else -> FileCollection(files, spec, loading, selected, open, ::toggle, grantMedia)
             }
         }
     }
@@ -484,8 +545,8 @@ fun LibraryScreen(key: String, nav: NavController, main: MainViewModel) {
 }
 
 @Composable
-private fun FolderList(folders: List<FolderGroup>, loading: Boolean, onOpen: (FolderGroup) -> Unit, onLong: (FolderGroup) -> Unit) {
-    if (folders.isEmpty()) { EmptyHint(loading); return }
+private fun FolderList(folders: List<FolderGroup>, loading: Boolean, kind: String, onGrantMedia: () -> Unit, onOpen: (FolderGroup) -> Unit, onLong: (FolderGroup) -> Unit) {
+    if (folders.isEmpty()) { EmptyHint(loading, kind, onGrantMedia); return }
     LazyColumn(contentPadding = PaddingValues(bottom = 24.dp)) {
         items(folders, key = { it.path }, contentType = { "folder" }) { g ->
             ListItem(
@@ -501,9 +562,9 @@ private fun FolderList(folders: List<FolderGroup>, loading: Boolean, onOpen: (Fo
 @Composable
 private fun FileCollection(
     files: List<File>, spec: LibSpec, loading: Boolean, selected: Set<String>,
-    onOpen: (File) -> Unit, onToggle: (File) -> Unit
+    onOpen: (File) -> Unit, onToggle: (File) -> Unit, onGrantMedia: (() -> Unit)? = null
 ) {
-    if (files.isEmpty()) { EmptyHint(loading); return }
+    if (files.isEmpty()) { EmptyHint(loading, spec.kind, onGrantMedia); return }
     val selecting = selected.isNotEmpty()
     // tap opens the file, or toggles it while something is selected; long press starts / extends the selection
     val click: (File) -> Unit = { if (selecting) onToggle(it) else onOpen(it) }
@@ -550,19 +611,25 @@ private fun FileCollection(
 }
 
 @Composable
-private fun EmptyHint(loading: Boolean) {
+private fun EmptyHint(loading: Boolean, kind: String = "", onGrantMedia: (() -> Unit)? = null) {
     val ctx = LocalContext.current
     val noAccess = android.os.Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()
+    val noMedia = kind.isNotEmpty() && mediaPermMissing(ctx, kind)
     Box(Modifier.fillMaxSize(), Alignment.Center) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text(
                 when {
                     loading -> "Scanning…"
+                    noMedia -> "Media permission is not granted, so this category cannot be shown."
                     noAccess -> "All-files access is not granted, so no files can be shown."
                     else -> "Nothing found"
                 },
                 color = MaterialTheme.colorScheme.outline
             )
+            if (!loading && noMedia && onGrantMedia != null) {
+                Spacer(Modifier.height(12.dp))
+                Button(onClick = onGrantMedia) { Text("Grant media permission") }
+            }
             if (!loading && noAccess) {
                 Spacer(Modifier.height(12.dp))
                 Button(onClick = {
