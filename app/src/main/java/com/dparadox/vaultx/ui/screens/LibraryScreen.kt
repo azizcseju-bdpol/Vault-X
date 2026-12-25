@@ -96,6 +96,46 @@ private fun queryStore(ctx: Context, uri: Uri): List<File> {
     return out
 }
 
+/**
+ * Fast category lookup through MediaStore.Files instead of walking the whole
+ * storage tree (a full walk can take minutes on a large phone and leaves the
+ * screen stuck on "Scanning…"). [exts] empty = any type; [sinceMs] > 0 limits
+ * to recently modified files; [pathPrefix] limits to one folder tree.
+ */
+private fun queryFiles(ctx: Context, exts: Set<String>, sinceMs: Long = 0, pathPrefix: String? = null): List<File> {
+    val out = ArrayList<File>()
+    val uri = MediaStore.Files.getContentUri("external")
+    val proj = arrayOf(MediaStore.MediaColumns.DATA)
+    val clauses = mutableListOf<String>()
+    val args = mutableListOf<String>()
+    if (exts.isNotEmpty()) {
+        clauses += exts.joinToString(" OR ", "(", ")") { "LOWER(${MediaStore.MediaColumns.DATA}) LIKE ?" }
+        exts.forEach { args += "%.$it" }
+    }
+    if (sinceMs > 0) {
+        clauses += "${MediaStore.MediaColumns.DATE_MODIFIED} >= ?"
+        args += (sinceMs / 1000).toString()
+    }
+    if (pathPrefix != null) {
+        clauses += "${MediaStore.MediaColumns.DATA} LIKE ?"
+        args += "$pathPrefix/%"
+    }
+    val sel = clauses.joinToString(" AND ").ifEmpty { null }
+    ctx.contentResolver.query(
+        uri, proj, sel, if (args.isEmpty()) null else args.toTypedArray(),
+        "${MediaStore.MediaColumns.DATE_MODIFIED} DESC"
+    )?.use { c ->
+        val i = c.getColumnIndexOrThrow(MediaStore.MediaColumns.DATA)
+        while (c.moveToNext() && out.size < 50_000) {
+            val p = c.getString(i) ?: continue
+            if (p.contains("/.") || p.contains("/Android/data/") || p.contains("/Android/obb/")) continue
+            val f = File(p)
+            if (f.isFile) out += f
+        }
+    }
+    return out
+}
+
 private fun walk(exts: Set<String>): List<File> {
     val root = Environment.getExternalStorageDirectory()
     val androidDir = File(root, "Android")
@@ -131,13 +171,22 @@ private fun walkRecent(days: Int = 30): List<File> {
 }
 
 private suspend fun scan(ctx: Context, spec: LibSpec): List<File> = withContext(Dispatchers.IO) {
-    if (spec.kind == "recent") return@withContext runCatching { walkRecent() }.getOrDefault(emptyList())
-    if (spec.kind == "downloads") return@withContext runCatching {
+    if (spec.kind == "recent") {
+        val since = System.currentTimeMillis() - 30 * 86_400_000L
+        val fast = runCatching { queryFiles(ctx, emptySet(), sinceMs = since) }.getOrDefault(emptyList())
+        return@withContext fast.ifEmpty { runCatching { walkRecent() }.getOrDefault(emptyList()) }
+    }
+    if (spec.kind == "downloads") {
         val dir = File(Environment.getExternalStorageDirectory(), "Download")
-        if (!dir.isDirectory) emptyList()
-        else dir.walkTopDown().filter { it.isFile && !it.name.startsWith(".") }
-            .take(20_000).toList().sortedByDescending { it.lastModified() }
-    }.getOrDefault(emptyList())
+        val fast = runCatching { queryFiles(ctx, emptySet(), pathPrefix = dir.path) }.getOrDefault(emptyList())
+        return@withContext fast.ifEmpty {
+            runCatching {
+                if (!dir.isDirectory) emptyList()
+                else dir.walkTopDown().filter { it.isFile && !it.name.startsWith(".") }
+                    .take(20_000).toList().sortedByDescending { it.lastModified() }
+            }.getOrDefault(emptyList())
+        }
+    }
     val uri = when (spec.kind) {
         "images" -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
         "video" -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
@@ -145,6 +194,7 @@ private suspend fun scan(ctx: Context, spec: LibSpec): List<File> = withContext(
         else -> null
     }
     var list: List<File> = if (uri != null) runCatching { queryStore(ctx, uri) }.getOrDefault(emptyList()) else emptyList()
+    if (list.isEmpty() && spec.exts.isNotEmpty()) list = runCatching { queryFiles(ctx, spec.exts) }.getOrDefault(emptyList())
     if (list.isEmpty() && spec.exts.isNotEmpty()) list = runCatching { walk(spec.exts) }.getOrDefault(emptyList())
     list.distinctBy { it.path }.sortedByDescending { it.lastModified() }
 }
@@ -501,7 +551,29 @@ private fun FileCollection(
 
 @Composable
 private fun EmptyHint(loading: Boolean) {
+    val ctx = LocalContext.current
+    val noAccess = android.os.Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()
     Box(Modifier.fillMaxSize(), Alignment.Center) {
-        Text(if (loading) "Scanning…" else "Nothing found", color = MaterialTheme.colorScheme.outline)
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(
+                when {
+                    loading -> "Scanning…"
+                    noAccess -> "All-files access is not granted, so no files can be shown."
+                    else -> "Nothing found"
+                },
+                color = MaterialTheme.colorScheme.outline
+            )
+            if (!loading && noAccess) {
+                Spacer(Modifier.height(12.dp))
+                Button(onClick = {
+                    ctx.startActivity(
+                        android.content.Intent(
+                            android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                            Uri.parse("package:${ctx.packageName}")
+                        )
+                    )
+                }) { Text("Grant access") }
+            }
+        }
     }
 }

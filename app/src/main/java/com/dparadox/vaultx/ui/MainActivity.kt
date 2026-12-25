@@ -163,6 +163,19 @@ fun PermissionGate(content: @Composable () -> Unit) {
     }
     val legacy = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { ok = hasAccess(ctx) }
     val notif = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    // MediaStore category queries (Images/Videos/Audio/Recent) return nothing on
+    // Android 13+ without READ_MEDIA_* even when all-files access is granted.
+    val media = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {}
+    LaunchedEffect(ok) {
+        if (ok && Build.VERSION.SDK_INT >= 33) {
+            val want = arrayOf(
+                Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VIDEO,
+                Manifest.permission.READ_MEDIA_AUDIO
+            ).filter { ContextCompat.checkSelfPermission(ctx, it) != PackageManager.PERMISSION_GRANTED }
+            if (want.isNotEmpty()) media.launch(want.toTypedArray())
+        }
+    }
     LaunchedEffect(Unit) { if (Build.VERSION.SDK_INT >= 33) notif.launch(Manifest.permission.POST_NOTIFICATIONS) }
 
     if (ok) content() else Column(Modifier.fillMaxSize().padding(32.dp), Arrangement.Center, Alignment.CenterHorizontally) {
