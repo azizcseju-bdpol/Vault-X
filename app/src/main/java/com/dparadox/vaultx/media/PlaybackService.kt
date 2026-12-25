@@ -44,6 +44,8 @@ class PlaybackService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        // Foreground immediately, before MediaSession setup: see FileOpService crash note.
+        ensureForeground()
         val s = MediaSession(this, "VaultXMusic")
         s.setCallback(object : MediaSession.Callback() {
             override fun onPlay() { music.resume() }
@@ -58,7 +60,20 @@ class PlaybackService : Service() {
         music.onChanged = { refresh() }
     }
 
+    private fun ensureForeground() {
+        if (foregroundStarted) return
+        try {
+            val n = Notification.Builder(this, Notif.CH_PLAYBACK).setSmallIcon(android.R.drawable.ic_media_play).setContentTitle("Vault X").build()
+            if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK) else startForeground(NOTIF_ID, n)
+            foregroundStarted = true
+        } catch (_: Exception) {
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Foreground first, whatever the action (Stop may be the first command delivered).
+        ensureForeground()
+        if (!foregroundStarted) { stopSelf(); return START_NOT_STICKY }
         when (intent?.action) {
             ACTION_STOP -> { stopAll(); return START_NOT_STICKY }
             ACTION_TOGGLE -> music.toggle()
@@ -66,12 +81,6 @@ class PlaybackService : Service() {
             ACTION_PREV -> music.previous()
         }
         if (music.current == null) {
-            // Started as a foreground service: it must call startForeground once before it may stop again.
-            try {
-                val n = Notification.Builder(this, Notif.CH_PLAYBACK).setSmallIcon(android.R.drawable.ic_media_play).setContentTitle("Vault X").build()
-                if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK) else startForeground(NOTIF_ID, n)
-            } catch (_: Exception) {
-            }
             stopAll(); return START_NOT_STICKY
         }
         refresh()
@@ -181,6 +190,9 @@ class PlaybackService : Service() {
         fun start(ctx: Context) {
             try { ContextCompat.startForegroundService(ctx, Intent(ctx, PlaybackService::class.java)) } catch (_: Exception) {}
         }
-        fun stop(ctx: Context) { ctx.stopService(Intent(ctx, PlaybackService::class.java)) }
+        fun stop(ctx: Context) {
+            // Queued stop intent, not stopService: avoids stopping before startForeground.
+            runCatching { ctx.startService(Intent(ctx, PlaybackService::class.java).setAction(ACTION_STOP)) }
+        }
     }
 }

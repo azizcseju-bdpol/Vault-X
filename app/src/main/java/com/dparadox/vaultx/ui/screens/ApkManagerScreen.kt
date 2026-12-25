@@ -159,6 +159,11 @@ fun ApkManagerScreen(nav: NavController) {
                     }) { Text("Uninstall selected", color = MaterialTheme.colorScheme.error) }
                 }
             }
+            VxRedWarning(
+                "Warning: clone, downgrade, freeze, clear data and batch uninstall are advanced. " +
+                    "Shizuku / Root actions can break the target app or remove its data for good.",
+                Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+            )
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
 
             if (tab == 0) {

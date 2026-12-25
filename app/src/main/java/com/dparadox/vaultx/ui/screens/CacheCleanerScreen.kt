@@ -56,6 +56,11 @@ fun CacheCleanerScreen(nav: NavController) {
         )
     }) { pad ->
         Column(Modifier.padding(pad).fillMaxSize()) {
+            VxRedWarning(
+                "Warning: cleaning cache can log out apps that keep their session in cache, " +
+                    "and they will need to sign in again.",
+                Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+            )
             if (priv == "off") {
                 AccessCard(nav)
             }
@@ -110,6 +115,10 @@ private fun ReadyView(s: CacheState.Ready, canClean: Boolean, onClean: (Set<Stri
     val selSize = s.apps.filter { it.pkg in sel }.sumOf { it.before }
     val shownSelected = shown.count { it.pkg in sel }
 
+    VxRedWarning(
+        "Warning: selected apps may be logged out if they keep their session in cache.",
+        Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+    )
     Summary(
         title = formatSize(selSize),
         sub = "${sel.size} of ${s.apps.size} apps selected",

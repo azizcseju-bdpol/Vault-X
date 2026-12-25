@@ -10,6 +10,7 @@ import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import android.widget.Toast
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -80,6 +81,7 @@ fun ToolsScreen(nav: NavController, onOpenSettings: () -> Unit) {
                 ToolTile(Icons.Rounded.CleaningServices, VxColor.CatApks, "Cache cleaner", "All apps · Root / Shizuku", Modifier.weight(1f)) { nav.navigate("cache") }
                 ToolTile(Icons.Rounded.Android, VxColor.CatApks, "APK manager", "Apps, extract, install", Modifier.weight(1f)) { nav.navigate("apks") }
             }
+            VxRedWarning("Warning: cache cleaning can log out apps that keep their session in cache. APK clone, downgrade, freeze and clear run through Shizuku / Root and can break the target app.")
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(VxSpace.md)) {
                 ToolTile(Icons.Rounded.PictureAsPdf, VxColor.CatDocs, "PDF tools", "Merge, split, images to PDF", Modifier.weight(1f)) { nav.navigate("pdftools") }
                 ToolTile(Icons.Rounded.Compress, VxColor.CatVideos, "Media compressor", "Shrink photos and videos", Modifier.weight(1f)) { nav.navigate("compress") }
@@ -87,6 +89,48 @@ fun ToolsScreen(nav: NavController, onOpenSettings: () -> Unit) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(VxSpace.md)) {
                 ToolTile(Icons.Rounded.PermMedia, VxColor.CatAudio, "Media library", "Videos, music, photos", Modifier.weight(1f)) { nav.navigate("media") }
                 ToolTile(Icons.Rounded.Lock, VxColor.CatFolders, "Encrypted vault", "AES private files", Modifier.weight(1f)) { nav.navigate("vault") }
+            }
+
+            VxSectionLabel("SD card / USB storage")
+            VxCard {
+                val volumes = remember {
+                    runCatching { com.dparadox.vaultx.data.files.FileOps.volumes(ctx) }.getOrDefault(emptyList())
+                }
+                volumes.forEach { v ->
+                    Text(
+                        "${v.name}: ${com.dparadox.vaultx.data.files.FileOps.formatSize(v.free)} free of " +
+                            com.dparadox.vaultx.data.files.FileOps.formatSize(v.total),
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                }
+                if (volumes.size <= 1) {
+                    Text(
+                        "No SD card or USB drive is mounted right now. Connect one and it will show here " +
+                            "and in the storage analyzer.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(Modifier.height(VxSpace.sm))
+                VxRedWarning("Warning: formatting erases everything on the SD card / USB drive.")
+                Spacer(Modifier.height(VxSpace.sm))
+                Text(
+                    "Android does not let a normal app format or rename a storage volume - that is " +
+                        "reserved for the system Settings app. This opens the system storage settings, " +
+                        "where the SD card / USB drive can be formatted or renamed.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(VxSpace.md))
+                OutlinedButton({
+                    if (!com.dparadox.vaultx.data.files.PrivilegedAccess.openSystemStorageSettings(ctx)) {
+                        Toast.makeText(ctx, "Could not open system storage settings", Toast.LENGTH_LONG).show()
+                    }
+                }) {
+                    Icon(Icons.Rounded.SdCard, null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Format / rename in system settings")
+                }
             }
 
             VxSectionLabel("Security")

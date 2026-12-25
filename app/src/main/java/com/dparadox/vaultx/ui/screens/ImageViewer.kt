@@ -54,6 +54,7 @@ import com.dparadox.vaultx.data.files.FileKind
 import com.dparadox.vaultx.data.files.FileOps
 import com.dparadox.vaultx.ui.ViewerQueue
 import com.dparadox.vaultx.ui.externalOpen
+import com.dparadox.vaultx.work.FileOpProgress
 import com.dparadox.vaultx.work.Uploads
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -183,7 +184,13 @@ fun ImageScreen(path: String, nav: NavController) {
                 TextButton({
                     confirmDelete = null
                     scope.launch {
-                        runCatching { sl.trash.trash(f) }
+                        runCatching {
+                            withContext(Dispatchers.IO) {
+                                FileOpProgress.run(ctx, "Moving to recycle bin", "Moved ${f.name} to recycle bin") { reporter ->
+                                    kotlinx.coroutines.runBlocking { sl.trash.trash(f, reporter) }
+                                }
+                            }
+                        }
                             .onSuccess { files.remove(f) }
                             .onFailure { Toast.makeText(ctx, it.message ?: "Delete failed", Toast.LENGTH_SHORT).show() }
                     }

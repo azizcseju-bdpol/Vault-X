@@ -251,9 +251,23 @@ class RestoreService : Service() {
         }
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_CANCEL) { RestoreManager.cancel(); return START_NOT_STICKY }
+    override fun onCreate() {
+        super.onCreate()
+        // Foreground immediately: see FileOpService (DidNotStartInTime crash on fast finish).
         show(build("Restoring from Telegram", "Preparing…", 0, true))
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Foreground first, whatever the action (Cancel/Stop may arrive first).
+        show(build("Restoring from Telegram", "Preparing…", 0, true))
+        if (!started) { stopSelf(); return START_NOT_STICKY }
+        if (intent?.action == ACTION_CANCEL) { RestoreManager.cancel(); return START_NOT_STICKY }
+        if (intent?.action == ACTION_STOP_IF_IDLE) {
+            if (!RestoreManager.running) {
+                ticker?.cancel(); stopForeground(STOP_FOREGROUND_REMOVE); stopSelf()
+            }
+            return START_NOT_STICKY
+        }
         ticker?.cancel()
         val sl = (application as VaultXApp).sl
         ticker = scope.launch {
@@ -275,13 +289,18 @@ class RestoreService : Service() {
     override fun onDestroy() {
         ticker?.cancel()
         scope.cancel()
+        started = false
         super.onDestroy()
     }
 
     companion object {
         const val NOTIF_ID = 2005
         const val ACTION_CANCEL = "com.dparadox.vaultx.CANCEL_RESTORE"
+        const val ACTION_STOP_IF_IDLE = "com.dparadox.vaultx.STOP_RESTORE_IF_IDLE"
         fun start(ctx: Context) { try { ContextCompat.startForegroundService(ctx, Intent(ctx, RestoreService::class.java)) } catch (_: Exception) {} }
-        fun stop(ctx: Context) { ctx.stopService(Intent(ctx, RestoreService::class.java)) }
+        fun stop(ctx: Context) {
+            // Queued stop intent, not stopService: avoids stopping before startForeground.
+            runCatching { ctx.startService(Intent(ctx, RestoreService::class.java).setAction(ACTION_STOP_IF_IDLE)) }
+        }
     }
 }

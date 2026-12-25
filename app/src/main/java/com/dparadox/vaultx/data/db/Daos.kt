@@ -32,6 +32,8 @@ interface TgDao {
     @Query("SELECT COUNT(*) FROM telegram_uploads") suspend fun count(): Int
     @Insert suspend fun insert(u: TgUpload)
     @Query("DELETE FROM telegram_uploads WHERE id = :id") suspend fun delete(id: Long)
+    @Query("DELETE FROM telegram_uploads WHERE id IN (:ids)") suspend fun deleteIds(ids: List<Long>)
+    @Query("SELECT * FROM telegram_uploads WHERE chatId = :chat") suspend fun listFor(chat: String): List<TgUpload>
     @Query("UPDATE telegram_uploads SET fileName = :name, folderPath = :folder WHERE id = :id")
     suspend fun rename(id: Long, name: String, folder: String)
 }
@@ -71,6 +73,7 @@ interface BackupDao {
     @Query("SELECT * FROM backup_history ORDER BY backedUpAt DESC LIMIT 500") fun recent(): Flow<List<BackupRecord>>
     @Query("SELECT COUNT(*) FROM backup_history") fun count(): Flow<Int>
     @Query("SELECT * FROM backup_history") suspend fun all(): List<BackupRecord>
+    @Query("DELETE FROM backup_history WHERE fp = :fp AND chatId = :chat") suspend fun deleteRecord(fp: String, chat: String)
 }
 
 @Dao
@@ -85,6 +88,7 @@ interface TargetDao {
     @Query("SELECT * FROM backup_folders ORDER BY path ASC") suspend fun folderList(): List<BackupFolder>
     @Insert(onConflict = OnConflictStrategy.IGNORE) suspend fun addFolder(f: BackupFolder): Long
     @Query("DELETE FROM backup_folders WHERE chatId = :chat AND path = :path") suspend fun removeFolder(chat: String, path: String)
+    @Query("DELETE FROM backup_folders WHERE chatId = :chat") suspend fun clearFolders(chat: String)
 }
 
 @Dao

@@ -15,6 +15,7 @@ import com.dparadox.vaultx.data.db.Favorite
 import com.dparadox.vaultx.data.db.Recent
 import com.dparadox.vaultx.data.files.FileOps
 import com.dparadox.vaultx.data.files.SortMode
+import com.dparadox.vaultx.work.FileOpProgress
 import com.dparadox.vaultx.work.Uploads
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.SharingStarted
@@ -49,6 +50,20 @@ class FilesViewModel(app: Application, private val saved: SavedStateHandle) : An
     var dualHistRi by mutableIntStateOf(-1)
     /** Bumped after every file operation so both panes reload their lists. */
     var dualRefresh by mutableIntStateOf(0)
+    /** Dual-Pane extension filter (e.g. "apk,zip"); blank = show everything. Folders always stay visible. */
+    var dualFilter by mutableStateOf("")
+    /** Dual-Pane home folder (MT Manager "Set as Home"), kept in plain prefs so it survives relaunch. */
+    var dualHome by mutableStateOf<File?>(
+        getApplication<Application>().getSharedPreferences("vaultx_files", android.content.Context.MODE_PRIVATE)
+            .getString("dual_home", null)?.let { File(it) }?.takeIf { it.isDirectory }
+    )
+
+    fun dualSetHome(dir: File) {
+        dualHome = dir
+        getApplication<Application>().getSharedPreferences("vaultx_files", android.content.Context.MODE_PRIVATE)
+            .edit().putString("dual_home", dir.path).apply()
+        message = "Home set to ${dir.path}"
+    }
 
     fun dualDir(pane: Int): File? = if (pane == 0) dualLeft else dualRight
     fun dualOtherDir(): File? = dualDir(1 - dualActive)
@@ -133,7 +148,14 @@ class FilesViewModel(app: Application, private val saved: SavedStateHandle) : An
         selected = if (f.path in selected) selected - f.path else selected + f.path
         com.dparadox.vaultx.ui.Feedback.select(getApplication())
     }
-    fun selectAll() { selected = items.map { it.path }.toSet(); com.dparadox.vaultx.ui.Feedback.select(getApplication()) }
+    fun selectAll() {
+        val dir = dualDir(dualActive)
+        if (dir != null && current == dir) {
+            val hidden = showHidden; val mode = sort
+            viewModelScope.launch { selected = withContext(Dispatchers.IO) { FileOps.list(dir, hidden, mode) }.map { it.path }.toSet() }
+        } else selected = items.map { it.path }.toSet()
+        com.dparadox.vaultx.ui.Feedback.select(getApplication())
+    }
     fun selectedFiles(): List<File> { val m = items.associateBy { it.path }; return selected.map { m[it] ?: File(it) } }
 
     fun search(q: String) {
@@ -152,11 +174,26 @@ class FilesViewModel(app: Application, private val saved: SavedStateHandle) : An
         }
     }
 
-    /** [permanent] = skip the recycle bin. */
+    /** [permanent] = skip the recycle bin. Progress + Cancel live in the notification. */
     fun delete(permanent: Boolean = false) {
         val fs = selectedFiles()
         run {
-            fs.forEach { if (permanent) sl.trash.deleteNow(it) else sl.trash.trash(it) }
+            FileOpProgress.run(getApplication(), if (permanent) "Deleting" else "Moving to recycle bin",
+                if (permanent) "Deleted ${fs.size} item(s)" else "Moved ${fs.size} item(s) to recycle bin") { reporter ->
+                val weights = fs.map { FileOps.size(it).coerceAtLeast(1L) }
+                val total = weights.sum()
+                var base = 0L
+                fs.forEachIndexed { i, f ->
+                    reporter.check(f.name)
+                    val sub = reporter.sub(base, weights[i], total)
+                    // trash/deleteNow are suspend; this block already runs on Dispatchers.IO.
+                    kotlinx.coroutines.runBlocking {
+                        if (permanent) sl.trash.deleteNow(f, sub) else sl.trash.trash(f, sub, weights[i])
+                    }
+                    base += weights[i]
+                    reporter.report(base, total, f.name)
+                }
+            }
             com.dparadox.vaultx.ui.Feedback.delete(getApplication())
         }
     }
@@ -175,18 +212,28 @@ class FilesViewModel(app: Application, private val saved: SavedStateHandle) : An
             clip = emptyList()
             message = "Pasted ${files.size} item(s) into ${targets.size} folder(s)"
         }) {
-            files.forEach { src ->
-                val s = src.canonicalPath
-                targets.forEach { dir ->
-                    val d = dir.canonicalPath
-                    // compare whole path segments: "/a/foobar" is NOT inside "/a/foo"
-                    require(!(src.isDirectory && (d == s || d.startsWith(s + File.separator)))) { "Cannot paste a folder into itself" }
-                }
-                targets.forEachIndexed { i, dir ->
-                    val last = i == targets.lastIndex
-                    if (isCut && src.parentFile?.canonicalPath == dir.canonicalPath) return@forEachIndexed   // already there
-                    val t = FileOps.unique(dir, src.name)
-                    if (isCut && last) FileOps.moveTo(src, t) else FileOps.copyTo(src, t)
+            FileOpProgress.run(getApplication(), if (isCut) "Moving" else "Copying",
+                if (isCut) "Moved ${files.size} item(s)" else "Copied ${files.size} item(s)") { reporter ->
+                val weights = files.map { FileOps.size(it).coerceAtLeast(1L) }
+                val total = weights.sum() * targets.size
+                var base = 0L
+                files.forEachIndexed { fi, src ->
+                    val s = src.canonicalPath
+                    targets.forEach { dir ->
+                        val d = dir.canonicalPath
+                        // compare whole path segments: "/a/foobar" is NOT inside "/a/foo"
+                        require(!(src.isDirectory && (d == s || d.startsWith(s + File.separator)))) { "Cannot paste a folder into itself" }
+                    }
+                    targets.forEachIndexed { i, dir ->
+                        val last = i == targets.lastIndex
+                        if (!(isCut && src.parentFile?.canonicalPath == dir.canonicalPath)) {   // already there: skip
+                            val t = FileOps.unique(dir, src.name)
+                            val sub = reporter.sub(base, weights[fi], total)
+                            if (isCut && last) FileOps.moveTo(src, t, sub, weights[fi]) else FileOps.copyTo(src, t, sub, weights[fi])
+                        }
+                        base += weights[fi]
+                        reporter.report(base, total, src.name)
+                    }
                 }
             }
         }
@@ -211,18 +258,30 @@ class FilesViewModel(app: Application, private val saved: SavedStateHandle) : An
     fun compress(format: String, name: String) {
         val d = current ?: return
         val files = selectedFiles()
-        run { FileOps.compress(files, FileOps.unique(d, "$name.$format"), format) }
+        run {
+            FileOpProgress.run(getApplication(), "Compressing", "Compressed to $name.$format") { reporter ->
+                FileOps.compress(files, FileOps.unique(d, "$name.$format"), format, reporter)
+            }
+        }
     }
 
     fun extract(f: File) {
         val d = f.parentFile ?: return
         val base = f.name.removeSuffix(".tar.gz").removeSuffix(".tgz").substringBeforeLast('.')
-        run { FileOps.extract(f, FileOps.unique(d, base)) }
+        run {
+            FileOpProgress.run(getApplication(), "Extracting", "Extracted ${f.name}") { reporter ->
+                FileOps.extract(f, FileOps.unique(d, base), reporter)
+            }
+        }
     }
 
     fun extractTo(f: File, dest: File) {
         val base = f.name.removeSuffix(".tar.gz").removeSuffix(".tgz").substringBeforeLast('.')
-        run { FileOps.extract(f, FileOps.unique(dest, base)) }
+        run {
+            FileOpProgress.run(getApplication(), "Extracting", "Extracted ${f.name}") { reporter ->
+                FileOps.extract(f, FileOps.unique(dest, base), reporter)
+            }
+        }
         message = "Extracting to ${dest.path}"
     }
 

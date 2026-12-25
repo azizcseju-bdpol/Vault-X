@@ -109,6 +109,11 @@ internal fun CloneApkDialog(source: CloneSource, onDismiss: () -> Unit) {
                             supportingText = pkgError?.let { { Text(it) } },
                             modifier = Modifier.fillMaxWidth()
                         )
+                        VxRedWarning(
+                            "Warning: a clone is a different app with a different signature. " +
+                                "Apps that check their signature or Play Integrity may refuse to run, and clone data is separate.",
+                            Modifier.padding(top = 8.dp)
+                        )
                         Text(
                             "Signed V1+V2+V3 with the VaultX key. The original app is not changed.",
                             style = MaterialTheme.typography.bodySmall,
@@ -200,6 +205,11 @@ internal fun SignApkDialog(apk: File, onDismiss: () -> Unit) {
                         SchemeRow("V1 (JAR signing, old Android)", v1) { v1 = it }
                         SchemeRow("V2 (Android 7+)", v2) { v2 = it }
                         SchemeRow("V3 (Android 9+, key rotation)", v3) { v3 = it }
+                        VxRedWarning(
+                            "Warning: re-signing changes the app signature. It will not update the original app, " +
+                                "and apps that check their signature may refuse to run.",
+                            Modifier.padding(top = 8.dp)
+                        )
                         Text(
                             "V1+V2+V3 works everywhere. V1 alone will not install on Android 11+ for new apps; " +
                                 "V3 alone needs Android 9+.",

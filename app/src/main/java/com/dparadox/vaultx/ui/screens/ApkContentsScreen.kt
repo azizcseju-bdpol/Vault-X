@@ -24,6 +24,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
 import com.dparadox.vaultx.data.files.ApkContents
@@ -34,6 +35,7 @@ import com.dparadox.vaultx.ui.components.MarinFace
 import com.dparadox.vaultx.ui.components.MarinFaces
 import com.dparadox.vaultx.ui.theme.LocalUiStyle
 import com.dparadox.vaultx.ui.theme.UiStyle
+import com.dparadox.vaultx.work.FileOpProgress
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -59,6 +61,7 @@ fun ApkContentsScreen(apkPath: String, nav: NavController) {
  */
 @Composable
 fun ApkContentsView(apk: File, onClose: () -> Unit) {
+    val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val snack = remember { SnackbarHostState() }
     var dir by rememberSaveable(apk.path) { mutableStateOf("") }
@@ -99,7 +102,11 @@ fun ApkContentsView(apk: File, onClose: () -> Unit) {
             busy = true
             val dest = File(ApkManager.backupDir(), "extracted")
             val r = withContext(Dispatchers.IO) {
-                runCatching { ZipTools.extractSelected(apk, paths, dest) }
+                runCatching {
+                    FileOpProgress.run(ctx, "Extracting", "Extracted from ${apk.name}") { reporter ->
+                        ZipTools.extractSelected(apk, paths, dest, reporter)
+                    }
+                }
             }
             busy = false; selected = emptySet()
             snack.showSnackbar(r.fold(

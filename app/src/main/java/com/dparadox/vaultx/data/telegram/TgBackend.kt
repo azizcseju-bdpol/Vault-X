@@ -25,8 +25,11 @@ interface TgBackend {
     suspend fun sendDocument(file: File, caption: String?, chatId: String = "", onProgress: ((Long) -> Unit)? = null): Result<Sent>
     /** Aborts the upload that is running right now (its sendDocument returns a failure). */
     fun cancelUpload()
-    /** Everything uploaded to the destination chat. Bot API cannot read chat history, so it returns a failure. */
-    suspend fun listRemote(): Result<List<RemoteFile>>
+    /**
+     * Everything uploaded to [chatId] ("" = the destination chat selected in settings, "me" = Saved Messages).
+     * Bot API cannot read chat history, so it returns a failure and callers must not treat that as "chat is empty".
+     */
+    suspend fun listRemote(chatId: String = ""): Result<List<RemoteFile>>
     suspend fun pinMessage(chatId: String, messageId: Long): Result<Unit>
     suspend fun unpinMessage(chatId: String, messageId: Long): Result<Unit>
     /** [onProgress] receives the number of bytes of this file downloaded so far (background threads). */
@@ -53,7 +56,7 @@ class TgRouter(private val bot: TelegramApi, private val td: TdlibClient, privat
         b().sendDocument(file, caption, chatId, onProgress)
     // Only one backend can have an upload running, so cancel both.
     override fun cancelUpload() { bot.cancelUpload(); td.cancelUpload() }
-    override suspend fun listRemote() = b().listRemote()
+    override suspend fun listRemote(chatId: String) = b().listRemote(chatId)
     override suspend fun pinMessage(chatId: String, messageId: Long) = b().pinMessage(chatId, messageId)
     override suspend fun unpinMessage(chatId: String, messageId: Long) = b().unpinMessage(chatId, messageId)
     override suspend fun download(fileId: String, dest: File, onProgress: ((Long) -> Unit)?) = b().download(fileId, dest, onProgress)

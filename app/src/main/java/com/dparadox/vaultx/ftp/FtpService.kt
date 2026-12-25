@@ -32,6 +32,11 @@ class FtpService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onCreate() {
+        super.onCreate()
+        goForeground(notification("Starting…"))
+    }
+
     private fun notification(text: String): Notification {
         val open = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
@@ -139,7 +144,7 @@ class FtpService : Service() {
         }
 
         fun stop(ctx: Context) {
-            ctx.startService(Intent(ctx, FtpService::class.java).setAction(ACTION_STOP))
+            runCatching { ctx.startService(Intent(ctx, FtpService::class.java).setAction(ACTION_STOP)) }
         }
 
         /** IPv4 addresses of this phone (Wi-Fi, hotspot, USB tethering). */
