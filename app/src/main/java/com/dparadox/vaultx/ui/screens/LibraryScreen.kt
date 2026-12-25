@@ -31,6 +31,9 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.material3.pulltorefresh.PullToRefreshContainer
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.navigation.NavController
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
@@ -267,7 +270,7 @@ fun LibraryScreen(key: String, nav: NavController, main: MainViewModel) {
         val ts = LibCache.get(key)?.first ?: 0L
         val stale = System.currentTimeMillis() - ts > 10 * 60_000L
         if (tick > 0 || stale || files.isEmpty()) {
-            loading = files.isEmpty()
+            loading = files.isEmpty() || tick > 0
             val fresh = scan(ctx, spec)
             if (fresh.isNotEmpty() || files.isEmpty()) {
                 files = fresh
@@ -340,6 +343,14 @@ fun LibraryScreen(key: String, nav: NavController, main: MainViewModel) {
             )
         )
     }
+    val pullState = rememberPullToRefreshState()
+    var pullRefreshing by remember { mutableStateOf(false) }
+    LaunchedEffect(pullState.isRefreshing) {
+        if (pullState.isRefreshing && !pullRefreshing) { pullRefreshing = true; tick++ }   // forced rescan + cache update
+    }
+    LaunchedEffect(loading, pullRefreshing) {
+        if (!loading && pullRefreshing) { pullRefreshing = false; pullState.endRefresh() }
+    }
     BackHandler(enabled = selecting || openFolder != null) { if (selecting) selected = emptySet() else openFolder = null }
 
     Scaffold(topBar = {
@@ -401,7 +412,8 @@ fun LibraryScreen(key: String, nav: NavController, main: MainViewModel) {
             }
         }
     }) { pad ->
-        Column(Modifier.padding(pad).fillMaxSize()) {
+        Box(Modifier.padding(pad).fillMaxSize().nestedScroll(pullState.nestedScrollConnection)) {
+        Column(Modifier.fillMaxSize()) {
             if (openFolder == null) {
                 TabRow(tab) {
                     Tab(tab == 0, { tab = 0 }, text = { Text("Folders (${folders.size})") })
@@ -425,6 +437,8 @@ fun LibraryScreen(key: String, nav: NavController, main: MainViewModel) {
                 }
                 else -> FileCollection(files, spec, loading, selected, open, ::toggle, grantMedia)
             }
+        }
+        PullToRefreshContainer(pullState, Modifier.align(Alignment.TopCenter))
         }
     }
 
