@@ -28,6 +28,7 @@ import com.dparadox.vaultx.work.BackupScanner
 import com.dparadox.vaultx.work.BackupScheduler
 import com.dparadox.vaultx.work.DbBackupJob
 import com.dparadox.vaultx.work.DbBackupScheduler
+import com.dparadox.vaultx.work.TelegramReconcile
 import com.dparadox.vaultx.work.restoreDbFromTelegram
 import com.dparadox.vaultx.work.Intervals
 import kotlinx.coroutines.Dispatchers
@@ -115,6 +116,8 @@ fun DbBackupTab(sl: ServiceLocator) {
     val autoInt by sl.settings.dbAutoInterval.collectAsState("daily")
     var view by rememberSaveable { mutableStateOf(0) }       // 0 uploaded, 1 not uploaded
     var busy by remember { mutableStateOf(false) }
+    val tgMode by sl.settings.tgMode.collectAsState("bot")
+    var refreshMsg by remember { mutableStateOf("") }
     var scanned by remember { mutableStateOf<List<BackupScanner.Candidate>?>(null) }
 
     val waiting = queue.filter { it.status != "DONE" }
@@ -162,8 +165,10 @@ fun DbBackupTab(sl: ServiceLocator) {
             onDismissRequest = { confirmReset = false },
             title = { Text("Reset database?") },
             text = {
-                Text("Clears the upload list, the backup history and the waiting queue of this app, so backups start from zero. The selected channels and their folders stay. " +
-                    "Files in Telegram and on this phone are not deleted.")
+                AdvancedWarning(
+                    "Advanced warning: this clears the upload list, the backup history and the waiting queue of this app, so backups start from zero " +
+                        "and files may be uploaded again. The selected channels and their folders stay. Files in Telegram and on this phone are not deleted."
+                )
             },
             confirmButton = {
                 TextButton({
@@ -198,6 +203,33 @@ fun DbBackupTab(sl: ServiceLocator) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilledTonalButton({ pickExportDir = true }) { Icon(Icons.Rounded.FileUpload, null); Spacer(Modifier.width(4.dp)); Text("Export") }
                 FilledTonalButton({ pickImport = true }) { Icon(Icons.Rounded.FileDownload, null); Spacer(Modifier.width(4.dp)); Text("Import") }
+            }
+        }
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedButton({
+                    scope.launch {
+                        busy = true
+                        // Telegram is the source of truth: add unknown files, drop entries deleted in Telegram.
+                        TelegramReconcile.syncAll(sl)
+                            .onSuccess { refreshMsg = it.describe() }
+                            .onFailure { refreshMsg = it.message ?: "Could not refresh from Telegram" }
+                        busy = false
+                    }
+                }, enabled = !busy && tgMode == "tdlib") {
+                    Icon(Icons.Rounded.Refresh, null); Spacer(Modifier.width(6.dp)); Text("Refresh from Telegram")
+                }
+                if (tgMode == "tdlib") {
+                    Text(
+                        "Shows only what is still in Telegram; stale entries are cleared. Also runs automatically in the background every 15 minutes.",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline
+                    )
+                } else {
+                    AdvancedWarning("Advanced warning: Bot API cannot read the channel, so files deleted in Telegram cannot be detected. Switch to TDLib in Settings for Refresh from Telegram and the 15-minute background refresh.")
+                }
+                if (refreshMsg.isNotBlank()) {
+                    Text(refreshMsg, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.outline)
+                }
             }
         }
         item {
@@ -238,6 +270,7 @@ fun DbBackupTab(sl: ServiceLocator) {
                         }
                         VxSwitch(autoOn, { v -> scope.launch { sl.settings.setDbAutoEnabled(v); DbBackupScheduler.apply(ctx, sl.settings) } })
                     }
+                    AdvancedWarning("Advanced warning: auto upload pins a fresh database copy in every selected channel and replaces the previous pin. Anyone who can read the channel can read that list.")
                     if (autoOn) IntervalPicker(autoInt) { v -> scope.launch { sl.settings.setDbAutoInterval(v); DbBackupScheduler.apply(ctx, sl.settings) } }
                 }
             }

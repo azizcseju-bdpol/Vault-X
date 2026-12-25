@@ -1,4 +1,4 @@
-@file:OptIn(ExperimentalMaterial3Api::class)
+@file:OptIn(ExperimentalMaterial3Api::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
 
 package com.dparadox.vaultx.ui.screens
 
@@ -6,6 +6,7 @@ import com.dparadox.vaultx.ui.components.VxSwitch
 
 import android.os.Environment
 import android.widget.Toast
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -25,7 +26,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.saveable.rememberSaveable
 import com.dparadox.vaultx.VaultXApp
 import com.dparadox.vaultx.ui.MainViewModel
-import com.dparadox.vaultx.data.db.CloudSync
 import com.dparadox.vaultx.data.db.QueueItem
 import com.dparadox.vaultx.data.db.TgUpload
 import com.dparadox.vaultx.data.files.FileOps
@@ -33,6 +33,8 @@ import com.dparadox.vaultx.ui.openWithChooser
 import com.dparadox.vaultx.ui.components.*
 import com.dparadox.vaultx.ui.theme.*
 import com.dparadox.vaultx.work.BackupScheduler
+import com.dparadox.vaultx.work.CloudRefreshScheduler
+import com.dparadox.vaultx.work.TelegramReconcile
 import com.dparadox.vaultx.work.RestoreManager
 import com.dparadox.vaultx.work.TransferTracker
 import com.dparadox.vaultx.work.Uploads
@@ -67,8 +69,16 @@ fun CloudScreen(main: MainViewModel, nav: androidx.navigation.NavController) {
     var filter by rememberSaveable { mutableStateOf("") }
     var picker by remember { mutableStateOf(false) }
     var channelsDialog by remember { mutableStateOf(false) }
+    var encCountdown by remember { mutableStateOf(false) }
     var editUpload by remember { mutableStateOf<TgUpload?>(null) }
     var deleteUpload by remember { mutableStateOf<TgUpload?>(null) }
+    // Multi-select in the Uploads list (Select button or long-press), for bulk delete.
+    var selectMode by remember { mutableStateOf(false) }
+    var selectedIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
+    var bulkDeleteConfirm by remember { mutableStateOf(false) }
+    var deleting by remember { mutableStateOf(false) }
+    var backupSyncing by remember { mutableStateOf(false) }
+    var backupSyncMsg by remember { mutableStateOf("") }
     var editQueue by remember { mutableStateOf<QueueItem?>(null) }
     val chatName by sl.settings.tgChatName.collectAsState("")
     // Channels ticked in the picker and their backup folders; the chip row switches which one the Cloud tab shows.
@@ -78,17 +88,47 @@ fun CloudScreen(main: MainViewModel, nav: androidx.navigation.NavController) {
     val targetFolders by sl.db.targetDao().allFolders().collectAsState(emptyList())
 
     LaunchedEffect(Unit) {
+        // Background refresh every 15 minutes keeps Cloud/Backup matching Telegram (TDLib mode).
+        runCatching { CloudRefreshScheduler.apply(ctx, sl.settings) }
         status = sl.telegram.getMe().fold({ "Connected as @$it" }, { "Not connected: ${it.message}" })
     }
+    // Selection belongs to one channel's list; never carry it across a channel switch.
+    LaunchedEffect(chatId) { selectedIds = emptySet(); selectMode = false }
 
-    // TDLib can read the channel: list everything that is in it (also what was uploaded before / elsewhere).
+    // Leaving the Uploads section auto-cancels selection: closing its window (Back / dismiss)
+    // or switching to Queue / Backup / DB must not bring the checkboxes and the old selection
+    // back on the next visit. The section is a dialog over this screen, so its state lives
+    // here and would otherwise survive being closed and reopened. Leaving the Cloud tab
+    // disposes this screen, and the selection state above is plain remember, so it is gone
+    // on return as well. A bulk delete already running keeps its captured list and finishes
+    // normally; only the selection UI is cleared.
+    LaunchedEffect(tab) {
+        if (tab != 0) {
+            selectMode = false
+            selectedIds = emptySet()
+            bulkDeleteConfirm = false
+        }
+    }
+
+    // TDLib can read the channel: Telegram is the source of truth. New files are added and local entries
+    // whose message was deleted directly in Telegram are removed (the old sync only ever added).
     suspend fun syncChannel() {
         if (syncing) return
         syncing = true
-        CloudSync.sync(sl)
-            .onSuccess { n -> syncMsg = if (n > 0) "Found $n new file(s) in the channel" else "Channel list is up to date" }
+        TelegramReconcile.syncChat(sl)
+            .onSuccess { syncMsg = it.describe() }
             .onFailure { syncMsg = it.message ?: "Could not read the channel" }
         syncing = false
+    }
+
+    // Backup section refresh: reconcile every selected channel, clearing stale backup records too.
+    suspend fun syncBackup() {
+        if (backupSyncing) return
+        backupSyncing = true
+        TelegramReconcile.syncAll(sl)
+            .onSuccess { backupSyncMsg = it.describe() }
+            .onFailure { backupSyncMsg = it.message ?: "Could not refresh from Telegram" }
+        backupSyncing = false
     }
     LaunchedEffect(tab, mode, chatId) { if (tab == 0 && mode == "tdlib") syncChannel() }
 
@@ -155,14 +195,39 @@ fun CloudScreen(main: MainViewModel, nav: androidx.navigation.NavController) {
         }
     }
 
-    // Removes the message from the Telegram channel, then the row from the list.
+    // Removes the message from the Telegram channel, then the local row, backup record and cached copy.
     fun deleteFromTelegram(u: TgUpload) {
         scope.launch {
-            sl.telegram.deleteMessage(u.chatId, u.messageId).onSuccess {
-                sl.db.tgDao().delete(u.id)
+            val (done, errors) = TelegramReconcile.deleteUploads(ctx, sl, listOf(u))
+            if (done.isNotEmpty()) {
+                selectedIds = selectedIds - u.id
                 com.dparadox.vaultx.ui.Feedback.delete(ctx)
                 Toast.makeText(ctx, "Deleted from Telegram", Toast.LENGTH_SHORT).show()
-            }.onFailure { Toast.makeText(ctx, "Delete failed: ${it.message}", Toast.LENGTH_LONG).show() }
+            } else {
+                Toast.makeText(ctx, "Delete failed: ${errors.firstOrNull() ?: "unknown error"}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    // Bulk delete: one Telegram delete per selected file; only confirmed deletions leave the local list.
+    fun bulkDelete(list: List<TgUpload>) {
+        if (list.isEmpty() || deleting) return
+        deleting = true
+        scope.launch {
+            val (done, errors) = TelegramReconcile.deleteUploads(ctx, sl, list)
+            deleting = false
+            selectedIds = selectedIds - done.map { it.id }.toSet()
+            if (selectedIds.isEmpty()) selectMode = false
+            if (done.isNotEmpty()) com.dparadox.vaultx.ui.Feedback.delete(ctx)
+            Toast.makeText(
+                ctx,
+                when {
+                    errors.isEmpty() -> "Deleted ${done.size} file(s) from Telegram"
+                    done.isEmpty() -> "Delete failed: ${errors.first()}"
+                    else -> "Deleted ${done.size} file(s); ${errors.size} failed: ${errors.first()}"
+                },
+                Toast.LENGTH_LONG
+            ).show()
         }
     }
 
@@ -212,12 +277,19 @@ fun CloudScreen(main: MainViewModel, nav: androidx.navigation.NavController) {
                 Text("Encrypted upload", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
                 VxSwitch(encOn, { on ->
                     if (!on) scope.launch { sl.settings.setEncEnabled(false) }
-                    else if (encRing.activeKey() != null) scope.launch { sl.settings.setEncEnabled(true) }
-                    else {
-                        Toast.makeText(ctx, "Set a password and create your keystore first", Toast.LENGTH_SHORT).show()
-                        nav.navigate("settings")
-                    }
+                    else encCountdown = true
                 })
+                if (encCountdown) EncryptedCountdownDialog(
+                    onDismiss = { encCountdown = false },
+                    onConfirm = {
+                        encCountdown = false
+                        if (encRing.activeKey() != null) scope.launch { sl.settings.setEncEnabled(true) }
+                        else {
+                            Toast.makeText(ctx, "Set a password and create your keystore first", Toast.LENGTH_SHORT).show()
+                            nav.navigate("settings")
+                        }
+                    }
+                )
             }
           }
         }
@@ -225,6 +297,28 @@ fun CloudScreen(main: MainViewModel, nav: androidx.navigation.NavController) {
             { channelsDialog = true },
             Modifier.fillMaxWidth().padding(16.dp, 0.dp, 16.dp, 8.dp)
         ) { Icon(Icons.Rounded.Add, null); Spacer(Modifier.width(6.dp)); Text("Add more channel") }
+        // Compact channel -> folders map (full editing stays in Channels & folders / Settings).
+        if (targets.isNotEmpty()) {
+            Column(Modifier.fillMaxWidth().padding(16.dp, 0.dp, 16.dp, 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                targets.forEach { t ->
+                    val fs = targetFolders.filter { it.chatId == t.chatId }.map { it.path }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Rounded.Campaign, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
+                        Spacer(Modifier.width(6.dp))
+                        Text(t.title, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            if (fs.isEmpty()) "no folders" else fs.joinToString(", ") { path ->
+                                // Show the last two segments so subfolders stay visible in the compact row.
+                                path.trimEnd('/').split('/').takeLast(2).joinToString("/")
+                            },
+                            style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.outline,
+                            maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+        }
         if (targets.size > 1) {
             Text("Showing files of:", Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.outline)
             LazyRow(contentPadding = PaddingValues(16.dp, 4.dp, 16.dp, 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -263,7 +357,7 @@ fun CloudScreen(main: MainViewModel, nav: androidx.navigation.NavController) {
             AlertDialog(
                 onDismissRequest = { deleteUpload = null },
                 title = { Text("Delete from Telegram?") },
-                text = { Text("“${u.fileName}” will be removed from the channel for everybody. This cannot be undone.") },
+                text = { AdvancedWarning("Advanced warning: “${u.fileName}” will be removed from the channel for everybody. This cannot be undone.") },
                 confirmButton = { TextButton({ deleteUpload = null; deleteFromTelegram(u) }) { Text("Delete") } },
                 dismissButton = { TextButton({ deleteUpload = null }) { Text("Cancel") } }
             )
@@ -282,7 +376,7 @@ fun CloudScreen(main: MainViewModel, nav: androidx.navigation.NavController) {
                     )
                     LinearProgressIndicator(progress = { xfer.percent / 100f }, modifier = Modifier.fillMaxWidth())
                     if (xfer.fileName.isNotBlank()) Text(xfer.fileName, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
-                    if (xfer.waitSec > 0) Text("Waiting ${xfer.waitSec}s before the next file (flood-wait protection)", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.tertiary)
+                    if (xfer.waitSec > 0) AdvancedWarning("Advanced warning: waiting ${xfer.waitSec}s before the next file (Telegram flood-wait protection). Do not force-stop uploads repeatedly.")
                     Text(
                         "Speed ${TransferTracker.speedText(xfer.speedBps)} · ${TransferTracker.etaText(xfer.etaSec)} left · " +
                             "${FileOps.formatSize(xfer.bytesDone)} of ${FileOps.formatSize(xfer.bytesTotal)}",
@@ -381,10 +475,9 @@ fun CloudScreen(main: MainViewModel, nav: androidx.navigation.NavController) {
                         Spacer(Modifier.weight(1f))
                         TextButton({ nav.navigate("history") }) { Icon(Icons.Rounded.History, null); Spacer(Modifier.width(4.dp)); Text("Show more") }
                     } else {
-                        Text(
-                            "Bot API cannot read the channel, so this list only has files uploaded from this app. Switch to TDLib in Settings to list everything in the channel.",
-                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline,
-                            modifier = Modifier.weight(1f)
+                        AdvancedWarning(
+                            "Advanced warning: Bot API cannot read the channel, so this list only has files uploaded from this app and files deleted in Telegram cannot be detected. Switch to TDLib in Settings to list everything in the channel.",
+                            Modifier.weight(1f)
                         )
                         TextButton({ nav.navigate("history") }) { Icon(Icons.Rounded.History, null); Spacer(Modifier.width(4.dp)); Text("Show more") }
                     }
@@ -400,10 +493,69 @@ fun CloudScreen(main: MainViewModel, nav: androidx.navigation.NavController) {
                         }
                     }
                 }
+                val visible = uploads.filter { (it.fileName.contains(filter, true) || it.folderPath.contains(filter, true)) && inFolder(it) }
+                // Multi-select toolbar: Select toggles checkboxes (long-press a row also starts selection).
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (!selectMode) {
+                        FilledTonalButton({ selectMode = true }, enabled = visible.isNotEmpty()) {
+                            Icon(Icons.Rounded.CheckBox, null); Spacer(Modifier.width(4.dp)); Text("Select")
+                        }
+                        Text("Long-press a file to select several", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.outline)
+                    } else {
+                        val allVisible = visible.isNotEmpty() && visible.all { it.id in selectedIds }
+                        Text("${selectedIds.size} selected", style = MaterialTheme.typography.labelLarge)
+                        TextButton({
+                            selectedIds = if (allVisible) selectedIds - visible.map { it.id }.toSet()
+                            else selectedIds + visible.map { it.id }
+                        }, enabled = visible.isNotEmpty()) { Text(if (allVisible) "Unselect all" else "Select all (${visible.size})") }
+                        FilledTonalButton(
+                            { bulkDeleteConfirm = true },
+                            enabled = selectedIds.isNotEmpty() && !deleting,
+                            colors = ButtonDefaults.filledTonalButtonColors(containerColor = MaterialTheme.colorScheme.errorContainer)
+                        ) {
+                            Icon(Icons.Rounded.Delete, null); Spacer(Modifier.width(4.dp))
+                            Text(if (deleting) "Deleting…" else "Delete selected (${selectedIds.size})")
+                        }
+                        TextButton({ selectMode = false; selectedIds = emptySet() }, enabled = !deleting) { Text("Cancel") }
+                    }
+                }
+                if (bulkDeleteConfirm) {
+                    val chosen = uploads.filter { it.id in selectedIds }
+                    AlertDialog(
+                        onDismissRequest = { bulkDeleteConfirm = false },
+                        title = { Text("Delete ${chosen.size} file(s) from Telegram?") },
+                        text = {
+                            AdvancedWarning(
+                                "Advanced warning: the selected files will be removed from the channel for everybody, " +
+                                    "and their local list entries, backup records and cached copies will be cleared. This cannot be undone."
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(enabled = !deleting, onClick = { bulkDeleteConfirm = false; bulkDelete(chosen) }) { Text("Delete all") }
+                        },
+                        dismissButton = { TextButton({ bulkDeleteConfirm = false }) { Text("Cancel") } }
+                    )
+                }
                 LazyColumn(contentPadding = PaddingValues(bottom = 24.dp)) {
                     if (uploads.isEmpty()) item { Text(if (mode == "tdlib") "Nothing found in this channel yet." else "Nothing uploaded yet. In Files, select items and tap the cloud-upload icon.", Modifier.padding(16.dp)) }
-                    items(uploads.filter { (it.fileName.contains(filter, true) || it.folderPath.contains(filter, true)) && inFolder(it) }, key = { it.id }) { u ->
+                    items(visible, key = { it.id }) { u ->
                         ListItem(
+                            modifier = Modifier.combinedClickable(
+                                onClick = {
+                                    if (selectMode) selectedIds = if (u.id in selectedIds) selectedIds - u.id else selectedIds + u.id
+                                },
+                                onLongClick = { selectMode = true; selectedIds = selectedIds + u.id }
+                            ),
+                            leadingContent = if (selectMode) {
+                                {
+                                    Checkbox(u.id in selectedIds, { on ->
+                                        selectedIds = if (on) selectedIds + u.id else selectedIds - u.id
+                                    })
+                                }
+                            } else null,
                             headlineContent = { Text(u.fileName, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                             supportingContent = { Text("${FileOps.formatSize(u.fileSize)}${if (u.folderPath.isNotBlank()) " • ${u.folderPath}" else ""} • msg ${u.messageId}") },
                             trailingContent = {
@@ -481,10 +633,42 @@ fun CloudScreen(main: MainViewModel, nav: androidx.navigation.NavController) {
             }
             2 -> LazyColumn(contentPadding = PaddingValues(16.dp, 16.dp, 16.dp, 24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 item { Text("Configure channels, folders, schedule and rules in Settings → Auto backup. New files are put in the Queue tab, where each can be paused or cancelled.") }
+                // Telegram is the source of truth here too: refresh drops entries deleted in Telegram.
+                item {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilledTonalButton({ scope.launch { syncBackup() } }, enabled = !backupSyncing && mode == "tdlib") {
+                                Icon(Icons.Rounded.Refresh, null); Spacer(Modifier.width(6.dp))
+                                Text(if (backupSyncing) "Refreshing from Telegram…" else "Refresh from Telegram")
+                            }
+                            if (backupSyncing) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                        }
+                        if (mode == "tdlib") {
+                            Text(
+                                "Only files still in Telegram are shown. This also refreshes automatically in the background every 15 minutes.",
+                                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline
+                            )
+                        } else {
+                            AdvancedWarning("Advanced warning: Bot API cannot read the channel, so files deleted in Telegram cannot be detected here. Switch to TDLib in Settings for Refresh from Telegram and the 15-minute background refresh.")
+                        }
+                        if (backupSyncMsg.isNotBlank()) {
+                            Text(backupSyncMsg, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.outline)
+                        }
+                    }
+                }
                 if (targets.isEmpty()) item { Text("No channel selected yet. Use “Choose / create” above and tick one or more channels.", style = MaterialTheme.typography.bodySmall) }
                 items(targets, key = { it.chatId }, contentType = { "row" }) { t ->
-                    val n = targetFolders.count { it.chatId == t.chatId }
-                    Text("${t.title} — $n folder(s)", style = MaterialTheme.typography.bodyMedium)
+                    val fs = targetFolders.filter { it.chatId == t.chatId }.map { it.path }
+                    Column {
+                        Text("${t.title} — ${fs.size} folder(s)", style = MaterialTheme.typography.bodyMedium)
+                        fs.forEach { path ->
+                            Text(
+                                path, style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.outline, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(start = 12.dp)
+                            )
+                        }
+                    }
                 }
                 item { Button({ BackupScheduler.runNow(ctx); Toast.makeText(ctx, "Backup started", Toast.LENGTH_SHORT).show() }) { Text("Backup now") } }
                 item { Text("Uploaded by backup ($backupCount)", style = MaterialTheme.typography.titleMedium) }

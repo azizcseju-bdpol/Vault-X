@@ -1,6 +1,9 @@
 package com.dparadox.vaultx.data.files
 
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.provider.Settings
 import java.io.File
 import java.io.InputStream
 
@@ -212,6 +215,30 @@ object PrivilegedAccess {
     }
 
     fun delete(f: File) { exec("rm -rf ${q(f.path)}") }
+
+    /**
+     * Opens the system storage screen, where SD card / USB format and rename live.
+     *
+     * Android has no public API for a normal app to format or rename a storage volume:
+     * [android.os.storage.StorageManager] / StorageVolume only describe volumes, and the
+     * format/rename operations are system/privileged (Settings app) only. So Vault X does
+     * not fake it and does not run shell format commands; it hands over to the system screen.
+     * Returns false when no storage settings screen could be opened.
+     */
+    fun openSystemStorageSettings(ctx: Context): Boolean {
+        val actions = listOf(
+            "android.settings.MEMORY_CARD_SETTINGS",
+            Settings.ACTION_INTERNAL_STORAGE_SETTINGS,
+            Settings.ACTION_SETTINGS
+        )
+        for (a in actions) {
+            val i = Intent(a).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (runCatching { ctx.packageManager.resolveActivity(i, 0) }.getOrNull() != null &&
+                runCatching { ctx.startActivity(i) }.isSuccess
+            ) return true
+        }
+        return false
+    }
     fun move(src: File, dst: File) { exec("mv ${q(src.path)} ${q(dst.path)}") }
     fun mkdir(f: File) { exec("mkdir -p ${q(f.path)}") }
 }

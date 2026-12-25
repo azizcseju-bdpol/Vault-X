@@ -31,6 +31,7 @@ import com.dparadox.vaultx.data.db.QueueItem
 import com.dparadox.vaultx.data.files.FileOps
 import com.dparadox.vaultx.work.BackupScanner
 import com.dparadox.vaultx.work.BackupScheduler
+import com.dparadox.vaultx.work.CloudRefreshScheduler
 import com.dparadox.vaultx.work.Uploads
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -93,7 +94,12 @@ fun CloudMediaScreen(nav: NavController) {
     var working by remember { mutableStateOf(false) }
     var picker by remember { mutableStateOf(false) }
 
-    LaunchedEffect(Unit) { BackupTargets.ensureSeeded(sl); folders = loadMediaFolders(ctx) }
+    LaunchedEffect(Unit) {
+        BackupTargets.ensureSeeded(sl)
+        // Keep the 15-minute Telegram refresh armed (drops entries deleted in Telegram).
+        runCatching { CloudRefreshScheduler.apply(ctx, sl.settings) }
+        folders = loadMediaFolders(ctx)
+    }
     // default channel: the first one that is ticked for backup
     LaunchedEffect(targets) { if (chats.isEmpty() || chats.any { c -> targets.none { it.chatId == c } }) chats = targets.firstOrNull()?.let { setOf(it.chatId) } ?: emptySet() }
 
@@ -153,6 +159,7 @@ fun CloudMediaScreen(nav: NavController) {
                                 if (backupOn) "On · new files upload every $interval (change in Settings)" else "Off · turns on when you tap Auto upload",
                                 style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline
                             )
+                            AdvancedWarning("Advanced warning: large folders can hit Telegram flood-wait limits; uploads then pause and continue automatically.")
                         }
                         VxSwitch(backupOn, { on -> scope.launch { sl.settings.setBackupEnabled(on); BackupScheduler.apply(ctx, sl.settings) } })
                     }

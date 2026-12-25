@@ -112,6 +112,8 @@ internal fun DowngradeApkDialog(apk: File, onDismiss: () -> Unit, onDone: () -> 
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Spacer(Modifier.height(10.dp))
+                        VxRedWarning("Warning: downgrading through Shizuku / Root can make the app crash or lose data. Back up first.")
+                        Spacer(Modifier.height(10.dp))
                         Text(
                             "Runs through Shizuku (or Root) with pm install -d -r, keeping app data.\n\n" +
                                 "• The APK must be signed with the same key as the installed app, or Android refuses it.\n" +

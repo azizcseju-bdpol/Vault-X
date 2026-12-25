@@ -1,8 +1,30 @@
+## 0.5.3
+- Audit fixes for 0.5.2: cancelling at the exact moment an operation finishes no longer orphans the result (recycle-bin rows are always written once the move completes), a cancelled/failed move to the bin or restore removes its partial copy, copying an unreadable folder fails loudly instead of silently copying it empty, and a failed copy removes its partial file.
+- Image viewer delete now shows the same progress notification; paste/trash batches no longer re-walk big folders just to weigh them; analyzer bounds parallel Root/Shizuku listings and empty-folder drill-down no longer re-scans.
+
+## 0.5.2
+- Storage analyzer fast scan: folders are walked in parallel with one stat per entry, folder sizes roll up bottom-up, volumes and app measuring run together, duplicate hashing is parallel. Same cards and drill-down.
+- Telegram Cloud Uploads selection auto-cancels when leaving the section (close, switch section, or leave the Cloud tab).
+- Copy / cut-move / delete / compress / extract now show a progress notification with a real progress bar, current file and Cancel, plus a completion/failure notification. Cancelling removes the half-written file or partial archive.
+
+## 0.5.1
+- Audit fixes: TDLib 1.8.72 data stamp, safe Telegram refresh (no wipe on partial history, DB-backup JSON excluded, message-id/dedupe fix), per-item bulk-delete cleanup, 15-minute refresh armed at app start on any network, untick-all clears destination, cleared channel folders stay cleared.
+- Dual Panel select-all/parent-row/Open terminal fixes; Library APK/split taps now use the same popups; storage analyzer free-% and duplicate-scan cancel fixes.
+
 # Vault X – changelog
 
 Newest first. The features themselves are described in [README.md](README.md).
 
 > Versions after v0.2.0 are in development / personal builds until published. The latest public release is v0.2.0.
+
+## v0.5.0 (testing)
+- Own compiled TDLib (paradox1905006/TDLib-paradox 1.8.72) replaces the previous TDLib artifact.
+- Dual-Pane redesign: compact MT Manager-like rows, path/disk header, bottom navigation, filter/sort/bookmarks/home menu.
+- APK tap info popup (FUNCTION/VIEW/INSTALL) and split APK popup (Install/View/Convert to apk).
+- Telegram Cloud multi-select bulk delete; Refresh from channel/Telegram removes stale cached entries; 15-minute background refresh; channel Save asks folders for that channel.
+- Storage analyzer redesign: Analyze/Clean cards, categories, apps and large files, folder drill-down by size.
+- Red bold-italic warnings on advanced features; encrypted upload 10-second locked warning; flood-wait default 5s.
+- SD/USB format and rename open system storage settings (Android has no public format/rename API for normal apps).
 
 ## v0.4.3
 - **VaultX Installer now appears in the chooser** when opening `.apk` / `.apks` / `.apkm` / `.xapk` from other file managers (e.g. Cx). Android's `pathPattern` does not backtrack over dots in a file name, so names like `Claude_1.261217.19_merged.apk` never matched; patterns now cover 0–6 extra dots for every extension, plus package-archive and octet-stream intent filters.

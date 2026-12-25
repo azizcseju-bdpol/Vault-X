@@ -5,11 +5,11 @@
 
 Vault X is an all-in-one Android file manager: five complete UI identities, a full APK manager (clone, sign, downgrade, merge, split install), Telegram cloud backup, self-hosted share links, media tools and viewers — in one app. Kotlin, Jetpack Compose, Material 3.
 
-Package `com.dparadox.vaultx` · minSdk 26 (Android 8.0) · compile/targetSdk 34 · current source version **0.4.3 (versionCode 37)**
+Package `com.dparadox.vaultx` · minSdk 26 (Android 8.0) · compile/targetSdk 34 · current source version **0.5.0 (versionCode 38)**
 
 Vault X is fully open source and fully free forever. No premium tier, no ads, no account needed — everything it can do, it does for everyone.
 
-> **Release status:** v0.4.3 (versionCode 37) is the latest public release. It includes the Marin UI, APK Downgrade, Split Merge, VaultX Installer and all other features in this source tree.
+> **Release status:** v0.5.0 (versionCode 38) is in testing. Latest public release is v0.4.3.
 
 Version history lives in [CHANGELOG.md](CHANGELOG.md).
 

@@ -23,6 +23,7 @@ import androidx.navigation.NavController
 import com.dparadox.vaultx.data.files.FileOps
 import com.dparadox.vaultx.data.files.ZipTools
 import com.dparadox.vaultx.ui.openFile
+import com.dparadox.vaultx.work.FileOpProgress
 import com.dparadox.vaultx.ui.theme.LocalUiStyle
 import com.dparadox.vaultx.ui.theme.UiStyle
 import kotlinx.coroutines.Dispatchers
@@ -67,10 +68,16 @@ fun ZipBrowserScreen(zipPath: String, nav: NavController) {
     BackHandler(enabled = selected.isNotEmpty() || dir.isNotEmpty()) { if (selected.isNotEmpty()) selected = emptySet() else up() }
     LaunchedEffect(error) { error?.let { snack.showSnackbar(it); error = null } }
 
-    fun work(okMessage: String, block: () -> Unit) {
+    /** [opTitle] set = progress notification with Cancel; the block gets the reporter. */
+    fun work(okMessage: String, opTitle: String? = null, block: (FileOpProgress.Reporter?) -> Unit) {
         scope.launch {
             busy = true
-            val r = withContext(Dispatchers.IO) { runCatching(block) }
+            val r = withContext(Dispatchers.IO) {
+                runCatching {
+                    if (opTitle == null) block(null)
+                    else FileOpProgress.run(ctx, opTitle, okMessage) { reporter -> block(reporter) }
+                }
+            }
             busy = false; selected = emptySet(); reload++
             snack.showSnackbar(r.fold({ okMessage }, { "Failed: ${it.message}" }))
         }
@@ -178,7 +185,7 @@ fun ZipBrowserScreen(zipPath: String, nav: NavController) {
             onDismissRequest = { deleting = null },
             title = { Text("Delete ${paths.size} item(s) from the zip?") },
             text = { Text("They are removed from the zip file itself. This cannot be undone.") },
-            confirmButton = { TextButton({ deleting = null; work("Deleted") { ZipTools.remove(zip, paths) } }) { Text("Delete") } },
+            confirmButton = { TextButton({ deleting = null; work("Deleted from ${zip.name}", "Deleting from zip") { reporter -> ZipTools.remove(zip, paths, reporter) } }) { Text("Delete") } },
             dismissButton = { TextButton({ deleting = null }) { Text("Cancel") } }
         )
     }
@@ -186,18 +193,19 @@ fun ZipBrowserScreen(zipPath: String, nav: NavController) {
     when (val a = action) {
         is ZipAction.CopyTo -> FolderPickerDialog(zip.parentFile ?: Environment.getExternalStorageDirectory(), Environment.getExternalStorageDirectory(), { action = null }) { dest ->
             action = null
-            work("Copied to ${dest.path}") { ZipTools.extractSelected(zip, a.paths, dest) }
+            work("Copied to ${dest.path}", "Copying from zip") { reporter -> ZipTools.extractSelected(zip, a.paths, dest, reporter) }
         }
         is ZipAction.MoveTo -> FolderPickerDialog(zip.parentFile ?: Environment.getExternalStorageDirectory(), Environment.getExternalStorageDirectory(), { action = null }) { dest ->
             action = null
-            work("Moved to ${dest.path}") {
-                ZipTools.extractSelected(zip, a.paths, dest)
-                ZipTools.remove(zip, a.paths) // only reached if extraction succeeded
+            work("Moved to ${dest.path}", "Moving from zip") { reporter ->
+                // Two halves of one bar: extract out, then rewrite the zip without the moved entries.
+                ZipTools.extractSelected(zip, a.paths, dest, reporter?.sub(0, 1, 2))
+                ZipTools.remove(zip, a.paths, reporter?.sub(1, 1, 2)) // only reached if extraction succeeded
             }
         }
         is ZipAction.Rename -> InputDialog("Rename inside zip", a.path.substringAfterLast('/'), { action = null }, selectBaseName = !a.isDir) { name ->
             action = null
-            work("Renamed") { ZipTools.rename(zip, a.path, name) }
+            work("Renamed in ${zip.name}", "Renaming in zip") { reporter -> ZipTools.rename(zip, a.path, name, reporter) }
         }
         null -> {}
     }

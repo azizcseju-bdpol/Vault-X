@@ -378,6 +378,12 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
+        <!-- Copy / move / delete / compress / extract progress with a Cancel action -->
+        <service
+            android:name=".work.FileOpService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
         <service
             android:name=".stream.StreamService"
             android:exported="false"

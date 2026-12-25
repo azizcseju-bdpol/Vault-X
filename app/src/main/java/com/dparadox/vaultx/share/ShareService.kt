@@ -26,12 +26,15 @@ class ShareService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            (application as VaultXApp).sl.share.killAll()
-            stopSelf()
-            return START_NOT_STICKY
-        }
+    override fun onCreate() {
+        super.onCreate()
+        ensureForeground()
+    }
+
+    private var foregroundStarted = false
+
+    private fun ensureForeground() {
+        if (foregroundStarted) return
         val stop = PendingIntent.getService(
             this, 0, Intent(this, ShareService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
@@ -49,8 +52,21 @@ class ShareService : Service() {
         }
         try {
             ServiceCompat.startForeground(this, 2002, n, type)
+            foregroundStarted = true
         } catch (e: Exception) {
             Log.e("VaultX", "startForeground failed: ${e.message}")
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Foreground first, whatever the action (Stop may be the first command delivered).
+        ensureForeground()
+        if (!foregroundStarted) { stopSelf(); return START_NOT_STICKY }
+        if (intent?.action == ACTION_STOP) {
+            (application as VaultXApp).sl.share.killAll()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
         }
         acquireLocks()
         return START_NOT_STICKY
@@ -80,7 +96,8 @@ class ShareService : Service() {
         const val ACTION_STOP = "com.dparadox.vaultx.STOP_SHARING"
         fun sync(ctx: Context, on: Boolean) {
             val i = Intent(ctx, ShareService::class.java)
-            if (on) ContextCompat.startForegroundService(ctx, i) else ctx.stopService(i)
+            if (on) ContextCompat.startForegroundService(ctx, i)
+            else runCatching { ctx.startService(i.setAction(ACTION_STOP)) } // queued stop, not stopService
         }
     }
 }

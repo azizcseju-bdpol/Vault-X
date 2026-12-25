@@ -23,6 +23,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
@@ -625,5 +626,220 @@ class DbBackupWorker(ctx: Context, p: WorkerParameters) : CoroutineWorker(ctx, p
             return Result.success()
         }
         return if (r.isSuccess) Result.success() else Result.retry()
+    }
+}
+
+/**
+ * Telegram is the source of truth for the Cloud / Backup lists.
+ *
+ * The old CloudSync (data/db/DbBackup.kt) only ADDED files found in the channel; a file deleted directly in
+ * Telegram stayed in the local list forever. This reconciles both ways for one channel: remote files that are
+ * unknown locally are added, local upload rows whose message is no longer in the channel are deleted, and
+ * backup-history records that no longer have a file in the channel are deleted (so the next backup uploads
+ * them again instead of believing they are still backed up).
+ *
+ * Safety: this only runs in TDLib mode. The Bot API cannot read channel history, so in Bot mode (or on any
+ * read error) nothing is deleted - a failed/empty-looking read must never wipe the local list. Deletion only
+ * happens after a complete successful history read of that channel.
+ */
+object TelegramReconcile {
+    data class Counts(
+        val added: Int = 0,
+        val removed: Int = 0,
+        val backupRemoved: Int = 0,
+        val chats: Int = 0,
+        val errors: List<String> = emptyList()
+    ) {
+        operator fun plus(o: Counts) = Counts(
+            added + o.added, removed + o.removed, backupRemoved + o.backupRemoved,
+            chats + o.chats, errors + o.errors
+        )
+
+        fun describe(): String {
+            val parts = ArrayList<String>()
+            if (added > 0) parts += "$added new file(s) found"
+            if (removed > 0) parts += "$removed removed (deleted in Telegram)"
+            if (backupRemoved > 0) parts += "$backupRemoved stale backup record(s) cleared"
+            if (parts.isEmpty()) parts += "Already up to date with Telegram"
+            var msg = parts.joinToString(", ")
+            if (errors.isNotEmpty()) msg += ". Could not refresh: " + errors.joinToString("; ")
+            return msg
+        }
+    }
+
+    private val lock = Mutex()
+
+    /** Bot API message ids are the plain number, TDLib ids are that number times 2^20: compare the plain number. */
+    private fun plainMsg(id: Long): Long = if (id >= (1L shl 20) && id % (1L shl 20) == 0L) id shr 20 else id
+
+    /** "name.ext.vxenc.part001of003" / "name.ext.part001of003" / "name.ext.vxenc" -> "name.ext" (the backed-up file). */
+    private fun baseName(fileName: String): String =
+        (FileParts.parse(fileName)?.base ?: fileName).removeSuffix(VxCrypt.EXT)
+
+    /** Folder of a local backup file relative to the storage root, matching TgUpload.folderPath. */
+    private fun relParent(path: String): String {
+        val root = Environment.getExternalStorageDirectory()
+        return File(path).parentFile?.relativeToOrNull(root)?.path.orEmpty()
+    }
+
+    private fun backupMatchesUpload(recPath: String, recChat: String, u: TgUpload): Boolean {
+        if (recChat.isNotEmpty() && recChat != u.chatId) return false
+        if (File(recPath).name != baseName(u.fileName)) return false
+        // Same name in a different folder is a different file; only reject when both folders are known.
+        val rel = relParent(recPath)
+        return u.folderPath.isBlank() || rel.isBlank() || rel == u.folderPath
+    }
+
+    /**
+     * Removes the local traces of uploads that are already gone from Telegram: the upload row, the matching
+     * backup-history record (so a later backup re-uploads the file) and the cached "open with" copy.
+     */
+    suspend fun removeLocal(ctx: Context?, sl: ServiceLocator, uploads: List<TgUpload>) {
+        if (uploads.isEmpty()) return
+        val records = sl.db.backupDao().all()
+        for (u in uploads) {
+            records.filter { backupMatchesUpload(it.path, it.chatId, u) }
+                .forEach { sl.db.backupDao().deleteRecord(it.fp, it.chatId) }
+            if (ctx != null) {
+                val openDir = File(ctx.cacheDir, "open")
+                File(openDir, u.fileName.substringAfterLast('/')).delete()
+                File(openDir, baseName(u.fileName).substringAfterLast('/')).delete()
+            }
+        }
+        sl.db.tgDao().deleteIds(uploads.map { it.id })
+    }
+
+    /**
+     * Bulk delete from Telegram, one message at a time (parallel deletes invite flood waits). A local row is
+     * removed only after Telegram confirmed that message is deleted; failures stay listed and are reported.
+     * Returns (deleted uploads, failure messages).
+     */
+    suspend fun deleteUploads(
+        ctx: Context?, sl: ServiceLocator, uploads: List<TgUpload>
+    ): Pair<List<TgUpload>, List<String>> {
+        val done = ArrayList<TgUpload>()
+        val errors = ArrayList<String>()
+        for (u in uploads) {
+            val r = sl.telegram.deleteMessage(u.chatId, u.messageId)
+            if (r.isSuccess) {
+                done += u
+                // Clean this row immediately so cancelling/navigating away cannot strand it.
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { removeLocal(ctx, sl, listOf(u)) }
+            } else errors += "${u.fileName}: ${r.exceptionOrNull()?.message ?: "delete failed"}"
+        }
+        return done to errors
+    }
+
+    /** Reconciles one channel ([chat] = settings key, "" = the channel selected in settings). */
+    suspend fun syncChat(sl: ServiceLocator, chat: String = ""): kotlin.Result<Counts> = lock.withLock {
+        runCatching {
+            if (sl.settings.tgMode.first() != "tdlib") {
+                throw IOException(
+                    "Bot API cannot read the channel, so deleted files cannot be detected. " +
+                        "Switch to TDLib in Settings to refresh from Telegram."
+                )
+            }
+            val key = com.dparadox.vaultx.data.chatKey(chat.ifBlank { sl.settings.tgChat.first() })
+            // Throws on any read failure: in that case nothing below runs and nothing is deleted.
+            val remote = sl.telegram.listRemote(chat).getOrThrow()
+                .filterNot { it.fileName.startsWith("vaultx_upload_db_") && it.fileName.endsWith(".json") }
+                .distinctBy { plainMsg(it.messageId) }
+            val dao = sl.db.tgDao()
+            val local = dao.listFor(key)
+            val remoteMsgs = remote.map { plainMsg(it.messageId) }.toSet()
+            val localMsgs = local.map { plainMsg(it.messageId) }.toMutableSet()
+
+            var added = 0
+            for (r in remote) {
+                if (plainMsg(r.messageId) in localMsgs) continue
+                dao.insert(
+                    TgUpload(
+                        chatId = key, messageId = r.messageId, fileId = r.fileId, fileName = r.fileName,
+                        fileSize = r.fileSize, folderPath = r.folderPath, uploadedAt = r.date
+                    )
+                )
+                localMsgs += plainMsg(r.messageId)
+                added++
+            }
+
+            // Stale: known locally, but the message is no longer in the channel.
+            val stale = local.filter { plainMsg(it.messageId) !in remoteMsgs }
+            if (stale.isNotEmpty()) dao.deleteIds(stale.map { it.id })
+
+            // Backup history has no message id, so it is matched by file name (parts / .vxenc names of the
+            // same file count as that file). A record is stale when nothing in the channel can be that file,
+            // or when the exact upload it came from vanished and no identical copy remains.
+            val remoteNames = remote.map { it.fileName }
+            val remoteNameFolder = remote.map { it.fileName to it.folderPath }.toSet()
+            fun plausible(name: String): Boolean = remoteNames.any {
+                it == name || it == name + VxCrypt.EXT ||
+                    it.startsWith("$name.part") || it.startsWith(name + VxCrypt.EXT + ".part")
+            }
+            // Legacy records (chatId "") count for every channel; only judge them when there is one channel.
+            val singleChannel = sl.db.targetDao().list().size <= 1
+            var backupRemoved = 0
+            for (rec in sl.db.backupDao().all()) {
+                if (rec.chatId != key && !(rec.chatId.isEmpty() && singleChannel)) continue
+                val name = File(rec.path).name
+                val vanished = stale.any { u ->
+                    backupMatchesUpload(rec.path, rec.chatId, u) &&
+                        (u.fileName to u.folderPath) !in remoteNameFolder
+                }
+                if (vanished || !plausible(name)) {
+                    sl.db.backupDao().deleteRecord(rec.fp, rec.chatId)
+                    backupRemoved++
+                }
+            }
+            Counts(added = added, removed = stale.size, backupRemoved = backupRemoved, chats = 1)
+        }
+    }
+
+    /** Reconciles every selected channel (Backup section / background refresh). One bad channel does not stop the rest. */
+    suspend fun syncAll(sl: ServiceLocator): kotlin.Result<Counts> {
+        BackupTargets.ensureSeeded(sl)
+        val targets = sl.db.targetDao().list()
+        if (targets.isEmpty()) return syncChat(sl, "")
+        var total = Counts()
+        for (t in targets) {
+            syncChat(sl, t.chatId)
+                .onSuccess { total += it }
+                .onFailure { total += Counts(errors = listOf("${t.title}: ${it.message ?: "refresh failed"}")) }
+        }
+        return if (total.chats == 0 && total.errors.isNotEmpty()) {
+            kotlin.Result.failure(IOException(total.errors.joinToString("; ")))
+        } else {
+            kotlin.Result.success(total)
+        }
+    }
+}
+
+/**
+ * Background refresh every 15 minutes (the shortest WorkManager periodic interval): keeps the Cloud and
+ * Backup lists matching Telegram even when files are deleted in Telegram while the app is closed.
+ * Scheduling is (re-)armed from the Cloud tab and after channel selection changes; KEEP means re-opening
+ * the Cloud tab does not push the next run back.
+ */
+object CloudRefreshScheduler {
+    private const val PERIODIC = "cloud_refresh_periodic"
+
+    suspend fun apply(ctx: Context, s: Settings) {
+        val req = PeriodicWorkRequestBuilder<CloudRefreshWorker>(15, TimeUnit.MINUTES)
+            .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+            .build()
+        WorkManager.getInstance(ctx)
+            .enqueueUniquePeriodicWork(PERIODIC, ExistingPeriodicWorkPolicy.UPDATE, req)
+    }
+}
+
+class CloudRefreshWorker(ctx: Context, p: WorkerParameters) : CoroutineWorker(ctx, p) {
+    override suspend fun doWork(): Result {
+        val sl = (applicationContext as VaultXApp).sl
+        // Bot mode cannot read channels and a logged-out TDLib cannot either: skip quietly, the next
+        // 15-minute run tries again. Never delete anything on a failed read (see TelegramReconcile).
+        if (sl.settings.tgMode.first() == "tdlib") {
+            val r = runCatching { TelegramReconcile.syncAll(sl) }.getOrNull()
+            if (r == null || r.isFailure) return Result.retry()
+        }
+        return Result.success()
     }
 }

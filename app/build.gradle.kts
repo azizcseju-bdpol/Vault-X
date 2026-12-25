@@ -14,8 +14,8 @@ android {
         applicationId = "com.dparadox.vaultx"
         minSdk = 26
         targetSdk = 34
-        versionCode = 37
-        versionName = "0.4.3"
+        versionCode = 42
+        versionName = "0.5.4"
         // TDLib ships ~20 MB of native code per CPU type; keep only what phones need.
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
@@ -125,8 +125,8 @@ dependencies {
     implementation("io.ktor:ktor-server-partial-content:2.3.12")
     implementation("org.slf4j:slf4j-nop:2.0.13")
 
-    // TDLib 1.8.61 prebuilt for Android (JitPack). Same artifact as Paradox Uploader, which is known to work.
-    implementation("com.github.fazilus:tdlib-android:1.8.61")
+    // Own compiled TDLib (paradox1905006/TDLib-paradox, JitPack), tag 1.8.72.
+    implementation("com.github.paradox1905006:TDLib-paradox:1.8.72")
 
     // Pure-JVM SSH client used for the localhost.run tunnel fallback (no native binary, uses Android DNS)
     implementation("com.github.mwiede:jsch:0.2.26") // pinned (was dynamic 0.2.+); last 0.2.x release
