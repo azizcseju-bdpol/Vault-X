@@ -90,22 +90,6 @@ fun ConsoleScreen(nav: NavController, main: MainViewModel) {
     }
     val links by produceState(emptyList<ShareManager.LinkUi>()) { while (true) { value = sl.share.snapshot(); delay(1000) } }
     var advanced by remember { mutableStateOf(false) }
-    // HARDENED (fork): one-time consent before the shell console can be used.
-    val consentPrefs = remember { ctx.getSharedPreferences("vaultx_consent", android.content.Context.MODE_PRIVATE) }
-    var consoleConsent by remember { mutableStateOf(consentPrefs.getBoolean("console", false)) }
-    if (!consoleConsent) {
-        AlertDialog(
-            onDismissRequest = { nav.popBackStack() },
-            title = { Text("Shell console") },
-            text = { Text("This console runs shell commands inside Vault X's sandbox (no root). Commands can read and change files the app can access, and start network tunnels. Only continue if you understand the commands you will run.") },
-            confirmButton = {
-                TextButton(onClick = {
-                    consentPrefs.edit().putBoolean("console", true).apply(); consoleConsent = true
-                }) { Text("I understand") }
-            },
-            dismissButton = { TextButton(onClick = { nav.popBackStack() }) { Text("Back") } }
-        )
-    }
     Column(Modifier.fillMaxSize()) {
         TopAppBar(title = { Text("Tunnel console") },
             navigationIcon = { IconButton({ nav.popBackStack() }) { Icon(Icons.Rounded.ArrowBack, "Back") } })

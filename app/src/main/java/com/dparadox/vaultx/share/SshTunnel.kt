@@ -1,8 +1,6 @@
 package com.dparadox.vaultx.share
 
 import com.jcraft.jsch.ChannelShell
-import com.jcraft.jsch.HostKey
-import com.jcraft.jsch.HostKeyRepository
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.KeyPair
 import com.jcraft.jsch.Logger
@@ -109,33 +107,8 @@ class SshTunnel(private val scope: CoroutineScope, private val keyDir: File) {
     ): Boolean {
         val jsch = JSch()
         addIdentity(jsch)
-        // HARDENED (fork): trust-on-first-use host key pinning. The first key seen for a
-        // provider is stored in known_hosts; if the key later CHANGES, the connection is
-        // rejected (possible MITM) instead of silently accepted.
-        keyDir.mkdirs()
-        val knownHosts = File(keyDir, "known_hosts").apply { if (!exists()) createNewFile() }
-        jsch.setKnownHosts(knownHosts.absolutePath)
-        val fileRepo = jsch.hostKeyRepository
-        jsch.hostKeyRepository = object : HostKeyRepository {
-            override fun check(host: String?, key: ByteArray?): Int {
-                val r = fileRepo.check(host, key)
-                if (r == HostKeyRepository.NOT_INCLUDED && host != null && key != null) {
-                    runCatching { fileRepo.add(HostKey(host, key), null) }
-                    onLog("[ssh] pinned host key for $host (first use)")
-                    return HostKeyRepository.OK
-                }
-                if (r == HostKeyRepository.CHANGED) onLog("[ssh] WARNING: host key for $host changed - refusing to connect")
-                return r
-            }
-            override fun add(hostkey: HostKey?, ui: UserInfo?) = fileRepo.add(hostkey, ui)
-            override fun remove(host: String?, type: String?) = fileRepo.remove(host, type)
-            override fun remove(host: String?, type: String?, key: ByteArray?) = fileRepo.remove(host, type, key)
-            override fun getHostKey(): Array<HostKey> = fileRepo.hostKey
-            override fun getHostKey(host: String?, type: String?): Array<HostKey> = fileRepo.getHostKey(host, type)
-            override fun getKnownHostsRepositoryID(): String = fileRepo.knownHostsRepositoryID
-        }
         val s = jsch.getSession(p.user, p.host, 22)
-        s.setConfig("StrictHostKeyChecking", "yes")
+        s.setConfig("StrictHostKeyChecking", "no")
         s.setConfig("PreferredAuthentications", "publickey,keyboard-interactive,password")
         s.setConfig("enable_auth_none", "no") // JSch fork option; ignored when unsupported
         s.setUserInfo(AnonUserInfo())

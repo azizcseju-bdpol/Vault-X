@@ -91,8 +91,6 @@ class ShareManager(
                 val roots = paths.map { File(it) }.filter { it.exists() }.distinctBy { it.name }
                 require(roots.isNotEmpty()) { "Nothing to share" }
                 require(username.isNullOrBlank() || !password.isNullOrBlank()) { "A password is required when a username is set" }
-                // HARDENED (fork): a public tunnel/domain link must never be password-less.
-                require(mode == "local" || !password.isNullOrBlank()) { "A password is required for a public link" }
                 val id = UUID.randomUUID().toString().take(8)
                 val port = freePort()
                 val s = LinkState(id, roots, username?.trim()?.takeIf { it.isNotEmpty() }, password?.takeIf { it.isNotBlank() }, System.currentTimeMillis() + minutes * 60_000L, port)

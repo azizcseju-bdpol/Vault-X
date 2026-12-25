@@ -14,9 +14,9 @@ data class ReleaseInfo(
 
 /** Looks at the GitHub releases of the Vault X repository and tells which ones are newer than the installed app. */
 object UpdateChecker {
-    const val REPO_URL = "https://github.com/azizcseju-bdpol/Vault-X" // fork: updates come from our own releases
+    const val REPO_URL = "https://github.com/paradox1905006/Vault-X"
     const val RELEASES_URL = "$REPO_URL/releases"
-    private const val API = "https://api.github.com/repos/azizcseju-bdpol/Vault-X/releases?per_page=100"
+    private const val API = "https://api.github.com/repos/paradox1905006/Vault-X/releases?per_page=100"
 
     /** "V0.1.20" / "v0.1.20-beta" / "0.1.20" → [0, 1, 20]. */
     fun parseVersion(s: String): List<Int> = Regex("\\d+").findAll(s).mapNotNull { it.value.toIntOrNull() }.toList()

@@ -986,11 +986,9 @@ private fun QuickAccess(vm: FilesViewModel, nav: NavController) {
 
         // APK, Documents, then custom shortcuts, then the + tile.
         val tiles = buildList<@Composable (Modifier) -> Unit> {
-            add { m -> QuickTile(Icons.Rounded.History, "Recent", primary, m, { goLibrary("recent") }) }
+            add { m -> QuickTile(Icons.Rounded.History, "New files", primary, m, { goLibrary("recent") }) }
             add { m -> QuickTile(Icons.Rounded.Android, "APK", primary, m, { goLibrary("apk") }) }
             add { m -> QuickTile(Icons.Rounded.Description, "Documents", primary, m, { goLibrary("docs") }) }
-            add { m -> QuickTile(Icons.Rounded.Archive, "Archives", primary, m, { goLibrary("archives") }) }
-            add { m -> QuickTile(Icons.Rounded.Download, "Downloads", primary, m, { goLibrary("downloads") }) }
             customs.forEach { c ->
                 add { m ->
                     QuickTile(if (c.type == "dir") Icons.Rounded.Folder else Icons.Rounded.Category, c.label, primary, m,
